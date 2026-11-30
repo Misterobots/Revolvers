@@ -264,7 +264,7 @@ static uint32_t build_zip(const char *zip_path, const char *frames_dir, const Na
     z->dtime = (uint16_t)(g_tm.tm_hour << 11 | g_tm.tm_min << 5 | g_tm.tm_sec / 2);
     z->ddate = (uint16_t)((g_tm.tm_year - 80) << 9 | (g_tm.tm_mon + 1) << 5 | g_tm.tm_mday);
     char path[PLAT_PATH_MAX + 64], name[128];
-    static const char *const top[] = {"issue.md", "sysinfo.txt", "screenshot.png", "log.txt", "previous-log.txt"};
+    static const char *const top[] = {"issue.md", "sysinfo.txt", "screenshot.png", "log.txt", "previous-log.txt", "reuploads.txt"};
     for (size_t i = 0; i < sizeof top / sizeof *top; i++) {
         snprintf(path, sizeof path, "%s/%s", g_dir, top[i]);
         if (plat_file_exists(path)) zip_file(z, path, top[i]);
@@ -327,6 +327,12 @@ void report_finish(const char *frames_dir, uint64_t frame) {
     }
     scrub(&info);
     write_buf(g_dir, "sysinfo.txt", &info);
+    char *ru = vk_texture_reuploads_text();
+    if (ru) {
+        Buf rb = {ru, strlen(ru), strlen(ru) + 1};
+        write_buf(g_dir, "reuploads.txt", &rb);
+        free(ru);
+    }
 
     const char *log = rt_log_path();
     if (log) {

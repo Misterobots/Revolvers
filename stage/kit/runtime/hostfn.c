@@ -10,7 +10,8 @@
 #include <string.h>
 
 #include "host.h"
-void rhi_label_install(void);   // rhi_label.c
+void rhi_label_install(void);        // rhi_label.c
+void orb_splitscreen_install(void);  // orb_splitscreen.c
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
 #define MAX_ADDED 64
@@ -181,7 +182,8 @@ void hostfn_seal(void) {
     rt_register_host(RT_RET_HOST, return_sentinel);
     sealed = 1;
     int n = rt_linked_modules(mods, 16);
-    rhi_label_install();   // (orbitals) NX2NAVI_RHI_LABELS: wraps a few console-RHI methods; nothing when off
+    rhi_label_install();        // (orbitals) NX2NAVI_RHI_LABELS: wraps a few console-RHI methods; nothing when off
+    orb_splitscreen_install();  // (orbitals) NX2NAVI_SWAP_SPLITSCREEN: live Maki/Omura horizontal split-screen swap
     rt_dispatch_init(mods, n);
 }
 

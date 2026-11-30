@@ -409,6 +409,7 @@ static void dummies_init(void) {
 }
 
 static void twins_release(VkCtx *c);
+static void tbv_ring_shutdown(VkCtx *c);
 
 // Releases the stand-ins and the depth twins. The device must be idle; the game path leaves them to process exit like
 // the pipelines.
@@ -416,6 +417,7 @@ void vk_exec_draw_shutdown(void) {
     if (!Z.ready) return;
     VkCtx *c = vk_ctx();
     twins_release(c);
+    tbv_ring_shutdown(c);
     for (int i = 0; i < DV_COUNT; i++) {
         if (Z.img[i].sview != Z.img[i].view) vkDestroyImageView(c->device, Z.img[i].sview, NULL);
         vkDestroyImageView(c->device, Z.img[i].view, NULL);
@@ -531,20 +533,25 @@ static int int_view_format(uint32_t nvn, VkFormat *vk) {
     return 0;
 }
 
-// Bytes per texel of the formats a storage view may reinterpret (int_view_format's and the 32/64/128-bit float and
-// unorm ones they alias); 0 unknown.
+// Bytes per texel of the uncompressed formats NVN2 views reinterpret between; 0 unknown.
 static int texel_bytes(VkFormat f) {
     switch (f) {
-    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_UNORM: return 1;
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM:
+    case VK_FORMAT_R8_SRGB: return 1;
     case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM:
-    case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8_UNORM: return 2;
+    case VK_FORMAT_R16_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_SRGB: return 2;
     case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R16G16_UINT:
-    case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R8G8B8A8_UINT:
-    case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM:
-    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
         return 4;
     case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R16G16B16A16_UINT:
-    case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: return 8;
+    case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM: return 8;
     case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
     default: return 0;
     }
@@ -576,15 +583,34 @@ static int raw_9e5(VkImage img, VkFormat f) {
 // vk_dump.c: 1 when img was written as raw RGB9E5 words this frame (dump it decoded as such).
 int vk_exec_raw_9e5(VkImage img, VkFormat f) { return raw_9e5(img, f); }
 
+// The format of an NVN2 texture view that reinterprets its texture's texels (nvnTextureViewSetFormat), e.g. R32UI <->
+// RGB9E5 / R11G11B10F or UNORM <-> SRGB, when the view format maps directly to a Vulkan format of the same texel size
+// that supports sampling or storage; the image is MUTABLE_FORMAT (vk_texture.c). VK_FORMAT_UNDEFINED: use img->format.
+static VkFormat reinterpret_format(const VkTexImage *img, const view_t *v, int hv, int storage) {
+    TexVkFormat b;
+    if (!hv || !v->set_format || img->block_views || img->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !tex_vk_format(v->format, &b) || b.vk != b.ideal || b.depth || b.stencil || b.vk == img->format)
+        return VK_FORMAT_UNDEFINED;
+    int n = texel_bytes(b.vk);
+    if (!n || n != texel_bytes(img->format)) return VK_FORMAT_UNDEFINED;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, b.vk, &fp);
+    VkFormatFeatureFlags need = storage ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (!(fp.optimalTilingFeatures & need)) return VK_FORMAT_UNDEFINED;
+    if (storage && img->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && int_view_format(v->format, NULL))
+        raw_note(img->image);
+    return b.vk;
+}
+
 // The format a storage view of img takes: the view's integer format when it sets one of the image's texel size (the
-// image is MUTABLE_FORMAT, vk_texture.c), else the image's own.
+// image is MUTABLE_FORMAT, vk_texture.c), else the image's UNORM storage format (for sRGB images on NVN2).
 static VkFormat storage_view_format(const VkTexImage *img, const view_t *v, int hv) {
     VkFormat f;
     if (hv && v->set_format && int_view_format(v->format, &f) && texel_bytes(f) && texel_bytes(f) == texel_bytes(img->format)) {
         if (img->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) raw_note(img->image);
         return f;
     }
-    return img->format;
+    return vk_storage_format(img->format);
 }
 
 // An image view of a registered texture for a shader resource of type `rtype` (GfxShaderRes.type); VK_NULL_HANDLE when
@@ -602,7 +628,8 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     case VK_IMAGE_VIEW_TYPE_3D: ok = img->type == VK_IMAGE_TYPE_3D; break;
     case VK_IMAGE_VIEW_TYPE_CUBE:
     case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
-        ok = img->type == VK_IMAGE_TYPE_2D && (img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+        ok = img->type == VK_IMAGE_TYPE_2D && (img->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                                               img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || img->cube_ok);
         break;
     default: ok = img->type == VK_IMAGE_TYPE_2D; break;
     }
@@ -636,8 +663,10 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
                     sw[i] = img->chan[sw[i] - NVN_TEXTURE_SWIZZLE_R];
             }
     }
-    uint32_t swz = (uint32_t)sw[0] | (uint32_t)sw[1] << 8 | (uint32_t)sw[2] << 16 | (uint32_t)sw[3] << 24;
-    VkFormat vf = storage ? storage_view_format(img, v, hv) : img->format;
+    uint32_t swz = (uint32_t)sw[0] | (uint32_t)sw[1] << 8 | (uint32_t)sw[2] << 16 | (uint32_t)sw[3] << 24 |
+                   (storage ? 0x80000000u : 0u);
+    VkFormat rf = reinterpret_format(img, v, hv, storage);
+    VkFormat vf = rf ? rf : storage ? storage_view_format(img, v, hv) : img->format;
     ViewKey k = {img->image, vf, vt, aspect, l0, nl, y0, ny, swz};
     if (!view_of.klen) nvn_hm_init(&view_of, sizeof(ViewKey)), nvn_hm_init(&views_by_image, sizeof(VkImage));
     VkImageView found = (VkImageView)nvn_hm_get(&view_of, &k);
@@ -649,6 +678,15 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
                                       .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
     if (img->block_views) ci.pNext = &use;   // the image's COLOR_ATTACHMENT usage is its block views' (vk_texture.c)
+    if (!storage && (img->usage & VK_IMAGE_USAGE_STORAGE_BIT) && vk_storage_format(vf) != vf) {
+        use.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (img->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+        ci.pNext = &use;   // an sRGB view has no storage usage to inherit
+    }
+    if (rf || vf != img->format) {   // a reinterpreting view takes only the usage it is created for
+        use.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT
+                            : (VK_IMAGE_USAGE_SAMPLED_BIT | (img->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
+        ci.pNext = &use;
+    }
     VkImageView view;
     if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
     ViewNode *n = malloc(sizeof *n);
@@ -675,6 +713,10 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
         VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
                                           .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
         if (blocks) ci.pNext = &use;   // not the BC image's sampling and transfer usages
+        else if ((img->usage & VK_IMAGE_USAGE_STORAGE_BIT) && vk_storage_format(format) != format) {
+            use.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (img->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+            ci.pNext = &use;
+        }
         if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS)
             rt_fatal("vk: render target view (format %d) could not be created", (int)format);
         ViewNode *n = malloc(sizeof *n);
@@ -1175,6 +1217,69 @@ static int tbv_retire(void) {
     return 1;
 }
 
+// Persistent device-local ring and per-submission table for unaligned read-only texel buffers (Niagara particle
+// emitters pack typed buffers at +8 mod 16). Copying on the GPU from sp.buffer reads GPU-written/mirrored contents
+// instead of stale host memory and reuses VkBufferViews across frames once the ring wraps.
+#define TBV_RING_BYTES (4u << 20)
+#define TBV_COPY_CACHE 64
+static struct {
+    VkBuffer buf;
+    VmaAllocation alloc;
+    uint64_t head;
+    int failed;
+} tbv_ring;
+static struct {
+    uint64_t fence, addr, size;
+    VkBuffer dst;
+    VkDeviceSize dst_off;
+    int cls;
+} tbv_copies[TBV_COPY_CACHE];
+static uint32_t tbv_copy_pos;
+
+static void tbv_ring_shutdown(VkCtx *c) {
+    if (tbv_ring.buf) vmaDestroyBuffer(c->vma, tbv_ring.buf, tbv_ring.alloc);
+    memset(&tbv_ring, 0, sizeof tbv_ring);
+    memset(tbv_copies, 0, sizeof tbv_copies);
+}
+
+void vk_exec_tbv_drop(uint64_t addr, uint64_t n) {
+    if (!n) return;
+    uint64_t hi = addr + n;
+    for (int i = 0; i < TBV_COPY_CACHE; i++)
+        if (tbv_copies[i].fence && addr < tbv_copies[i].addr + tbv_copies[i].size && tbv_copies[i].addr < hi)
+            tbv_copies[i].fence = 0;
+}
+
+static int tbv_ring_alloc(uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    uint64_t step = (size + 255) & ~255ull;
+    if (!step || step > TBV_RING_BYTES / 4 || tbv_ring.failed) return 0;
+    if (!tbv_ring.buf) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = TBV_RING_BYTES,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &tbv_ring.buf, &tbv_ring.alloc, NULL) != VK_SUCCESS) {
+            tbv_ring.failed = 1;
+            return 0;
+        }
+    }
+    if (tbv_ring.head + step > TBV_RING_BYTES) tbv_ring.head = 0;
+    *buf = tbv_ring.buf;
+    *off = tbv_ring.head;
+    tbv_ring.head += step;
+    return 1;
+}
+
+static int tbv_copy_find(const VkExec *ex, uint64_t addr, uint64_t n, VkDescriptorBufferInfo *out, int *cls_out) {
+    for (int i = 0; i < TBV_COPY_CACHE; i++)
+        if (tbv_copies[i].fence == ex->fence && tbv_copies[i].addr == addr && tbv_copies[i].size >= n) {
+            *out = (VkDescriptorBufferInfo){tbv_copies[i].dst, tbv_copies[i].dst_off, n};
+            if (cls_out) *cls_out = tbv_copies[i].cls;
+            return 1;
+        }
+    return 0;
+}
+
 // (orbitals) why a buffer texture got the zero view: the first few of each reason (writes dropped there are lost data)
 // (orbitals, diagnostic) what the newest texel_view call decided, for the frame dump (vk_dump_texel)
 typedef struct { int id, written, format, vkfmt, scratch; uint32_t bpe; uint64_t addr, size, off, range; VkBuffer buf;
@@ -1194,8 +1299,21 @@ static VkBufferView texel_view(VkExec *ex, int id, int written) {
     uint64_t max = (uint64_t)l->maxTexelBufferElements * bpe, align = l->minTexelBufferOffsetAlignment;
     if (!align) align = 16;
     VkDescriptorBufferInfo bi;
-    {   // (diagnostic) buffer textures whose start is not view-aligned: bind_range copies them from CPU memory at record
-        // time (stale when the GPU wrote them) or, for GPU-only memory, fails
+    int gpu_copied = 0;
+    if (!written) {
+        VkMemSpan sp;
+        if (addr && vk_mem_resolve(addr, 1, &sp)) {
+            uint64_t n = size && size < sp.avail ? size : sp.avail;
+            if (n > max) n = max;
+            int cls = sp.cls;
+            if (n && sp.offset % align != 0 && tbv_copy_find(ex, addr, n, &bi, &cls)) {
+                RS.volatile_ = 1;
+                count_use(cls, VK_MUSE_UBO, n);
+                gpu_copied = 1;
+            }
+        }
+    }
+    if (!gpu_copied) {
         VkMemSpan sp;
         if (vk_mem_resolve(addr, 1, &sp) && sp.offset % align) {
             static int n;
@@ -1204,8 +1322,8 @@ static VkBufferView texel_view(VkExec *ex, int id, int written) {
                                  (unsigned long long)size, format, written ? "written" : "read",
                                  sp.alloc ? "GPU-only memory: zero view" : "copied from CPU memory");
         }
+        if (!bind_range(ex, addr, size, align, max, written ? VK_MUSE_SSBO : VK_MUSE_UBO, written, &bi)) TV_ZERO("bind_range failed");
     }
-    if (!bind_range(ex, addr, size, align, max, written ? VK_MUSE_SSBO : VK_MUSE_UBO, written, &bi)) TV_ZERO("bind_range failed");
     // The translator declares format-less buffer images float-typed (no answer for handles in a uniform block): a
     // 32-bit integer view would convert the float bits it stores (UE's list heads cleared to 0xffffffff came out 0 and a
     // light-grid compute walked its lists forever). The float format of the same width keeps the bits.
@@ -2766,14 +2884,13 @@ static const RsList *rs_list(const VkExec *ex, const VkPipeInfo *info) {
                     if (np == RS_PTRS) { ok = 0; break; }
                     ptr[np++] = (RsPtr){st, r};
                 }
-            } else if ((b->kind == GFX_RES_TEX || b->kind == GFX_RES_IMG) && b->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
-                       b->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            } else if (b->kind == GFX_RES_TEX || b->kind == GFX_RES_IMG) {
                 int img = b->kind == GFX_RES_IMG, cap = img ? 32 : 128;
                 for (uint32_t k = 0; k < cnt; k++) {
                     int slot = r->slot + (int)k;
                     if (slot >= 0 && slot < cap) rs_add(tmp, &n, ex, img ? &ex->img[st][slot] : &ex->tex[st][slot], 8);
                 }
-                if (ubo_tex_res(r)) ok = 0;   // handles read from memory: no signature covers them
+                if (ubo_tex_res(r) || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) ok = 0;
             }
         }
         uint64_t bytes = 0;
@@ -3154,6 +3271,17 @@ static void record_fixed(VkExec *ex) {
             ex->recorded += 3;
         }
     }
+    if ((ex->dirty & VK_EXEC_DIRTY_DEPTH_BOUNDS) && vk_pipeline_depth_bounds_dynamic()) {
+        int en = ex->depth_bounds.enable != 0;
+        float lo = en ? ex->depth_bounds.lo : 0.0f, hi = en ? ex->depth_bounds.hi : 1.0f;
+        if (lo < 0.0f) lo = 0.0f;
+        if (lo > 1.0f) lo = 1.0f;
+        if (hi < lo) hi = lo;
+        if (hi > 1.0f) hi = 1.0f;
+        vkCmdSetDepthBoundsTestEnable(cb, en ? VK_TRUE : VK_FALSE);
+        vkCmdSetDepthBounds(cb, lo, hi);
+        ex->recorded += 2;
+    }
     ex->dirty = 0;
 }
 
@@ -3274,6 +3402,8 @@ static int pipe_memo_on(void) {
     if (PM.on < 0) PM.on = cfg_bool("NX2NAVI_PIPE_MEMO");
     return PM.on;
 }
+
+static int prepare_texel_copies(VkExec *ex, const VkPipeInfo *info);
 
 // Pass, shaders, pipeline, fixed state and resources for a draw. 0: the draw is skipped.
 // ---- draw accounting: why draws were not drawn
@@ -3487,6 +3617,10 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     if (pending) return draw_skipped(ex, mesh, SK_PIPE_PENDING);   // a background worker is building it: skipped until it is ready
     if (!p || !info) return draw_skipped(ex, mesh, SK_PIPE_FAILED);
     if (info->pool && !pool_on()) return draw_skipped(ex, mesh, SK_POOL_OFF);
+    {
+        VkCommandBuffer cb0 = ex->cb;
+        if (prepare_texel_copies(ex, info) && ex->cb != cb0) ex->dirty = VK_EXEC_DIRTY_ALL;
+    }
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
         vk_pipeline_set_dynamic(ex->cb, &s);
@@ -3519,6 +3653,91 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     DRS.issued[mesh]++;
     draw_stats_tick();
     return 1;
+}
+
+static int prepare_texel_copies(VkExec *ex, const VkPipeInfo *info) {
+    int has_tbv = 0;
+    for (uint32_t i = 0; i < info->n_bindings; i++)
+        if (info->bindings[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) { has_tbv = 1; break; }
+    if (!has_tbv) return 0;
+    const VkPhysicalDeviceLimits *lim = &vk_ctx()->props.limits;
+    uint64_t align = lim->minTexelBufferOffsetAlignment ? lim->minTexelBufferOffsetAlignment : 16;
+    struct { int id, fmt; uint64_t addr, n; } pend[32];
+    int npend = 0;
+    vk_texture_lock();
+    for (uint32_t i = 0; i < info->n_bindings && npend < 32; i++) {
+        const VkPipeBinding *b = &info->bindings[i];
+        if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) continue;
+        const GfxShaderRes *r = b->res;
+        uint32_t cnt = b->count ? b->count : 1;
+        int st = nvn_stage_of(b->stage);
+        for (uint32_t k = 0; k < cnt && npend < 32; k++) {
+            int slot = r->slot + (int)k;
+            uint64_t h = slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
+            if (!h && ubo_tex_res(r)) h = ubo_tex_handle(ex, st, r, k);
+            if (!h) continue;
+            int id = (int)(h & 0xfffff), format = 0;
+            uint64_t addr = 0, size = 0;
+            uint32_t bpe = 0;
+            TexVkFormat tf = {0};
+            if (!vk_texture_buffer_locked(id, &addr, &size, &format, &bpe) || !tex_vk_format(format, &tf)) continue;
+            VkMemSpan sp;
+            if (!addr || !vk_mem_resolve(addr, 1, &sp)) continue;
+            uint64_t max = (uint64_t)lim->maxTexelBufferElements * bpe;
+            uint64_t n = size && size < sp.avail ? size : sp.avail;
+            if (n > max) n = max;
+            if (!n || sp.offset % align == 0) continue;
+            VkDescriptorBufferInfo dummy;
+            if (tbv_copy_find(ex, addr, n, &dummy, NULL)) continue;
+            int dup = 0;
+            for (int m = 0; m < npend; m++)
+                if (pend[m].addr == addr && pend[m].n >= n) { dup = 1; break; }
+            if (!dup) pend[npend++] = (typeof(pend[0])){id, format, addr, n};
+        }
+    }
+    vk_texture_unlock();
+    if (!npend) return 0;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    int reopen = 0, copied = 0;
+    for (int m = 0; m < npend; m++) {
+        VkMemSpan sp;
+        VkDescriptorBufferInfo dummy;
+        if (!vk_mem_resolve(pend[m].addr, 1, &sp) || tbv_copy_find(ex, pend[m].addr, pend[m].n, &dummy, NULL)) continue;
+        VK_MEM_USE(sp);
+        if (!sp.buffer) continue;
+        if (!cb) {
+            cb = vk_exec_inline_begin(&reopen);
+            if (!cb) break;
+        }
+        VkBuffer dst = VK_NULL_HANDLE;
+        VkDeviceSize dst_off = 0;
+        if (!tbv_ring_alloc(pend[m].n, &dst, &dst_off)) (void)scratch(ex, pend[m].n, &dst, &dst_off);
+        VkBufferCopy bc = {.srcOffset = sp.offset, .dstOffset = dst_off, .size = pend[m].n};
+        vkCmdCopyBuffer(cb, sp.buffer, dst, 1, &bc);
+        VK_MEM_BOUND(sp);
+        uint32_t cslot = tbv_copy_pos++ % TBV_COPY_CACHE;
+        tbv_copies[cslot].fence = ex->fence, tbv_copies[cslot].addr = pend[m].addr, tbv_copies[cslot].size = pend[m].n;
+        tbv_copies[cslot].dst = dst, tbv_copies[cslot].dst_off = dst_off, tbv_copies[cslot].cls = sp.cls;
+        copied++;
+        static int nlog;
+        if (nlog++ < 20)
+            rt_log("vk: texel view %d at %#llx (+%llu over %llu-byte alignment) size %#llx fmt %d read: copied on GPU",
+                   pend[m].id, (unsigned long long)pend[m].addr, (unsigned long long)(sp.offset % align),
+                   (unsigned long long)align, (unsigned long long)pend[m].n, pend[m].fmt);
+    }
+    if (cb) {
+        if (copied) {
+            VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                   .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                   .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT};
+            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+            vkCmdPipelineBarrier2(cb, &di);
+        }
+        vk_exec_inline_end(reopen);
+    }
+    return reopen;
 }
 
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
@@ -3774,6 +3993,10 @@ static uint32_t mo_vertex_buffers(VkExec *ex) {
 // before already set.
 static void mo_emit(VkCommandBuffer cb) {
     int dyn_vi = vk_pipeline_vertex_input_dynamic();
+    if (vk_pipeline_depth_bounds_dynamic()) {
+        vkCmdSetDepthBoundsTestEnable(cb, VK_FALSE);
+        vkCmdSetDepthBounds(cb, 0.0f, 1.0f);
+    }
     VkPipeline pipe = VK_NULL_HANDLE;
     uint32_t st = UINT32_MAX, vb = UINT32_MAX;
     VkPipelineLayout lay[2] = {0};
@@ -4839,6 +5062,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
     if ((info->pool && !pool_on()) || shader_skipped(cs)) return;   // NX2NAVI_POOL=0, NX2NAVI_SKIP_SHADERS
     vk_exec_barrier(ex);   // ends the pass; earlier writes are visible to the shader
+    (void)prepare_texel_copies(ex, info);
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     c0_dim[0] = (uint32_t)d->x, c0_dim[1] = (uint32_t)d->y, c0_dim[2] = (uint32_t)d->z;
     twin_dispatch = 1;
@@ -4976,6 +5200,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     VkBuffer ibuf = ip.buffer;
     VkDeviceSize ioff = ip.offset;
     dc_clamp(ex, &ip, &ibuf, &ioff);   // the counts the copy and the dispatch below read
+    (void)prepare_texel_copies(ex, info);
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     c0_dim[0] = c0_dim[1] = c0_dim[2] = 0;
     B.c0_valid[2] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads

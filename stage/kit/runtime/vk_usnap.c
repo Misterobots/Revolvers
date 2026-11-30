@@ -433,7 +433,10 @@ int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferI
     return 1;
 }
 
+__attribute__((weak)) void vk_exec_tbv_drop(uint64_t addr, uint64_t n) { (void)addr; (void)n; }
+
 void vk_usnap_drop(uint64_t addr, uint64_t n) {
+    if (n) vk_exec_tbv_drop(addr, n);
     if (!U.mode || !n) return;
     if (U.nwr == U.cwr) U.wr = grow(U.wr, &U.cwr, sizeof *U.wr);
     U.wr[U.nwr++] = (Wrote){addr, addr + n, U.fence};

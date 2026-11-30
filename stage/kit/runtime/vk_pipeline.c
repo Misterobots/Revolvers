@@ -75,7 +75,7 @@ static struct {
     struct { uint64_t links, wlinks, dlinks, requeued, link_fail, defer, lib_n[4], lib_fail, swaps, slow, pre_used[4]; double link_ms, link_max, lib_ms[4], lib_max[4], dlink_ms, dlink_max; } g;
     int vs_outs_all;                   // NX2NAVI_VS_OUTS: 0 union of paired fragment inputs, 1 (all) all 32 output locations
     int dyn_vi, dyn_clamp, dyn_poly, dyn_blend_en, dyn_blend_eq, dyn_wmask, dyn_a2c;
-    int f_logic_op, f_depth_clamp, f_fill_non_solid, f_dual_src, f_full_subgroups;
+    int f_logic_op, f_depth_clamp, f_depth_bounds, f_fill_non_solid, f_dual_src, f_full_subgroups;
     int pv_last;                       // provokingVertexLast enabled: NVN's default is the last vertex
     VkShaderStageFlags sg32_stages;    // stages that accept requiredSubgroupSize = 32 (0: not available)
     VkDynamicState dyn[32];
@@ -239,6 +239,7 @@ static int ensure_init(void) {
     P.f_full_subgroups = v13.computeFullSubgroups;
     P.f_logic_op = f2.features.logicOp;
     P.f_depth_clamp = f2.features.depthClamp;
+    P.f_depth_bounds = f2.features.depthBounds;
     P.f_fill_non_solid = f2.features.fillModeNonSolid;
     P.f_dual_src = f2.features.dualSrcBlend;
 #define PROC(field, name) (P.field = (void *)vkGetDeviceProcAddr(c->device, name))
@@ -295,6 +296,8 @@ static int ensure_init(void) {
     P.n_dyn = 0;
     for (size_t i = 0; i < sizeof core / sizeof *core; i++) P.dyn[P.n_dyn++] = core[i];
     P.dyn[P.n_dyn++] = P.dyn_vi ? VK_DYNAMIC_STATE_VERTEX_INPUT_EXT : VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (P.f_depth_bounds)
+        P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     if (P.dyn_clamp) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
     if (P.dyn_poly) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
     if (P.dyn_blend_en) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
@@ -610,6 +613,7 @@ static void vertex_input(const VkPipeState *s, VtxInput *v) {
 }
 
 int vk_pipeline_vertex_input_dynamic(void) { return ensure_init() && P.dyn_vi; }
+int vk_pipeline_depth_bounds_dynamic(void) { return ensure_init() && P.f_depth_bounds; }
 
 PFN_vkCmdPushDescriptorSetKHR vk_pipeline_push_fn(void) { return ensure_init() ? P.push : NULL; }
 PFN_vkCmdPushDescriptorSetWithTemplateKHR vk_pipeline_push_tpl_fn(void) { return ensure_init() && P.tpl ? P.tpl_push : NULL; }
@@ -683,6 +687,122 @@ static uint32_t *spirv_dual_source(const uint32_t *w, uint64_t n, uint64_t *out_
     o[at + 4] = 4u << 16 | SPV_OP_DECORATE, o[at + 5] = w[at + 1], o[at + 6] = SPV_DEC_INDEX, o[at + 7] = 1;
     memcpy(o + at + 8, w + at + 4, (n - at - 4) * 4);
     *out_n = n + 4;
+    return o;
+}
+
+// NVN hardware float blender option SET_BLEND_FLOAT_OPTION = ZERO_TIMES_ANYTHING_IS_ZERO (0 * NaN = 0, 0 * Inf = 0).
+// Vulkan evaluates float blending under IEEE rules (0 * NaN = NaN), which writes NaN into RGBA16F / R11G11B10F targets
+// when UE5 translucency / fog / particle shaders leave NaN/Inf RGB on alpha-0 pixels, blowing up bloom across viewports.
+// Per colour output c (0..7), 2 bits in `bz`: 1 = weight 0 when .w == 0.0, 2 = weight 0 when .w == 1.0, 3 = weight 0 always.
+static uint32_t *spirv_blend_zero(const uint32_t *w, uint64_t n, uint16_t bz, uint64_t *out_n) {
+    if (!bz || n < 5) return NULL;
+    uint32_t bound = w[3] < (1u << 22) ? w[3] : 0;
+    if (!bound) return NULL;
+    uint8_t *loc = malloc(bound), *idx1 = calloc(bound, 1);
+    uint32_t *ptr_out = calloc(bound, sizeof *ptr_out);
+    if (!loc || !idx1 || !ptr_out) { free(loc); free(idx1); free(ptr_out); return NULL; }
+    memset(loc, 0xff, bound);
+    uint32_t ep_fn = 0, t_bool = 0, t_uint = 0, t_float = 0, t_v3f = 0, t_v4f = 0, t_v3u = 0, t_v3b = 0, out_vars[8] = {0};
+    uint64_t first_fn = 0;
+    for (uint64_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) { free(loc); free(idx1); free(ptr_out); return NULL; }
+        if (op == SPV_OP_ENTRY_POINT && len >= 3 && w[i + 1] == 4) ep_fn = w[i + 2];
+        else if (op == SPV_OP_DECORATE && len >= 4 && w[i + 1] < bound && w[i + 2] == SPV_DEC_LOCATION && w[i + 3] < 8)
+            loc[w[i + 1]] = (uint8_t)w[i + 3];
+        else if (op == SPV_OP_DECORATE && len >= 4 && w[i + 1] < bound && w[i + 2] == SPV_DEC_INDEX && w[i + 3] == 1)
+            idx1[w[i + 1]] = 1;
+        else if (op == 20 && !t_bool) t_bool = w[i + 1];
+        else if (op == SPV_OP_TYPE_INT && len >= 4 && w[i + 2] == 32 && w[i + 3] == 0 && !t_uint) t_uint = w[i + 1];
+        else if (op == SPV_OP_TYPE_FLOAT && len >= 3 && w[i + 2] == 32 && !t_float) t_float = w[i + 1];
+        else if (op == SPV_OP_TYPE_VECTOR && len >= 4) {
+            if (t_float && w[i + 2] == t_float && w[i + 3] == 3) t_v3f = w[i + 1];
+            else if (t_float && w[i + 2] == t_float && w[i + 3] == 4) t_v4f = w[i + 1];
+            else if (t_uint && w[i + 2] == t_uint && w[i + 3] == 3) t_v3u = w[i + 1];
+            else if (t_bool && w[i + 2] == t_bool && w[i + 3] == 3) t_v3b = w[i + 1];
+        } else if (op == SPV_OP_TYPE_POINTER && len >= 4 && w[i + 1] < bound && w[i + 2] == SPV_SC_OUTPUT)
+            ptr_out[w[i + 1]] = w[i + 3];
+        else if (op == SPV_OP_VARIABLE && len >= 4 && w[i + 3] == SPV_SC_OUTPUT && w[i + 1] < bound && w[i + 2] < bound) {
+            uint8_t c = loc[w[i + 2]];
+            if (c < 8 && !idx1[w[i + 2]] && t_v4f && ptr_out[w[i + 1]] == t_v4f) out_vars[c] = w[i + 2];
+        } else if (op == SPV_OP_FUNCTION) { first_fn = i; break; }
+        i += len;
+    }
+    free(loc); free(idx1); free(ptr_out);
+    if (!ep_fn || !first_fn || !t_float || !t_v4f) return NULL;
+    int n_act = 0;
+    uint8_t act_m[8];
+    uint32_t act_v[8];
+    for (int c = 0; c < 8; c++) {
+        uint8_t m = (uint8_t)((bz >> (2 * c)) & 3u);
+        if (m && out_vars[c]) act_m[n_act] = m, act_v[n_act++] = out_vars[c];
+    }
+    if (!n_act) return NULL;
+    uint32_t n_rets = 0;
+    int in_ep = 0;
+    for (uint64_t i = first_fn; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) return NULL;
+        if (op == SPV_OP_FUNCTION) in_ep = (len >= 3 && w[i + 2] == ep_fn);
+        else if (op == 56) in_ep = 0;
+        else if (in_ep && op == 253) n_rets++;
+        i += len;
+    }
+    if (!n_rets) return NULL;
+    uint32_t decl[64];
+    int nd = 0;
+    if (!t_bool) t_bool = bound++, decl[nd++] = 2u << 16 | 20u, decl[nd++] = t_bool;
+    if (!t_uint) t_uint = bound++, decl[nd++] = 4u << 16 | SPV_OP_TYPE_INT, decl[nd++] = t_uint, decl[nd++] = 32, decl[nd++] = 0;
+    if (!t_v3f) t_v3f = bound++, decl[nd++] = 4u << 16 | SPV_OP_TYPE_VECTOR, decl[nd++] = t_v3f, decl[nd++] = t_float, decl[nd++] = 3;
+    if (!t_v3u) t_v3u = bound++, decl[nd++] = 4u << 16 | SPV_OP_TYPE_VECTOR, decl[nd++] = t_v3u, decl[nd++] = t_uint, decl[nd++] = 3;
+    if (!t_v3b) t_v3b = bound++, decl[nd++] = 4u << 16 | SPV_OP_TYPE_VECTOR, decl[nd++] = t_v3b, decl[nd++] = t_bool, decl[nd++] = 3;
+    uint32_t cf0 = bound++, cf1 = bound++, cv3f0 = bound++, cuexp = bound++, cv3uexp = bound++;
+    decl[nd++] = 4u << 16 | SPV_OP_CONSTANT, decl[nd++] = t_float, decl[nd++] = cf0, decl[nd++] = 0;
+    decl[nd++] = 4u << 16 | SPV_OP_CONSTANT, decl[nd++] = t_float, decl[nd++] = cf1, decl[nd++] = 0x3f800000u;
+    decl[nd++] = 6u << 16 | SPV_OP_CONSTANT_COMPOSITE, decl[nd++] = t_v3f, decl[nd++] = cv3f0, decl[nd++] = cf0, decl[nd++] = cf0, decl[nd++] = cf0;
+    decl[nd++] = 4u << 16 | SPV_OP_CONSTANT, decl[nd++] = t_uint, decl[nd++] = cuexp, decl[nd++] = 0x7f800000u;
+    decl[nd++] = 6u << 16 | SPV_OP_CONSTANT_COMPOSITE, decl[nd++] = t_v3u, decl[nd++] = cv3uexp, decl[nd++] = cuexp, decl[nd++] = cuexp, decl[nd++] = cuexp;
+    uint64_t cap = n + (uint64_t)nd + (uint64_t)n_rets * (uint64_t)n_act * 80u;
+    uint32_t *o = malloc(cap * 4);
+    if (!o) return NULL;
+    uint64_t p = first_fn;
+    memcpy(o, w, first_fn * 4);
+    memcpy(o + p, decl, (size_t)nd * 4), p += (uint64_t)nd;
+    in_ep = 0;
+    for (uint64_t i = first_fn; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == SPV_OP_FUNCTION) in_ep = (len >= 3 && w[i + 2] == ep_fn);
+        else if (op == 56) in_ep = 0;
+        if (in_ep && op == 253) {
+            if (p + (uint64_t)n_act * 72u + len > cap) { free(o); return NULL; }
+            for (int k = 0; k < n_act; k++) {
+                uint8_t m = act_m[k];
+                uint32_t ov = act_v[k];
+                uint32_t val = bound++, rgb = bound++, bits = bound++, msk = bound++, nf = bound++;
+                o[p++] = 4u << 16 | 61u, o[p++] = t_v4f, o[p++] = val, o[p++] = ov;
+                o[p++] = 8u << 16 | 79u, o[p++] = t_v3f, o[p++] = rgb, o[p++] = val, o[p++] = val, o[p++] = 0, o[p++] = 1, o[p++] = 2;
+                o[p++] = 4u << 16 | 124u, o[p++] = t_v3u, o[p++] = bits, o[p++] = rgb;
+                o[p++] = 5u << 16 | 199u, o[p++] = t_v3u, o[p++] = msk, o[p++] = bits, o[p++] = cv3uexp;
+                o[p++] = 5u << 16 | 170u, o[p++] = t_v3b, o[p++] = nf, o[p++] = msk, o[p++] = cv3uexp;
+                uint32_t cond3 = nf;
+                if (m == 1 || m == 2) {
+                    uint32_t a = bound++, wz = bound++, wz3 = bound++;
+                    cond3 = bound++;
+                    o[p++] = 5u << 16 | 81u, o[p++] = t_float, o[p++] = a, o[p++] = val, o[p++] = 3;
+                    o[p++] = 5u << 16 | 180u, o[p++] = t_bool, o[p++] = wz, o[p++] = a, o[p++] = m == 1 ? cf0 : cf1;
+                    o[p++] = 6u << 16 | 80u, o[p++] = t_v3b, o[p++] = wz3, o[p++] = wz, o[p++] = wz, o[p++] = wz;
+                    o[p++] = 5u << 16 | 167u, o[p++] = t_v3b, o[p++] = cond3, o[p++] = wz3, o[p++] = nf;
+                }
+                uint32_t crgb = bound++, clean = bound++;
+                o[p++] = 6u << 16 | 169u, o[p++] = t_v3f, o[p++] = crgb, o[p++] = cond3, o[p++] = cv3f0, o[p++] = rgb;
+                o[p++] = 9u << 16 | 79u, o[p++] = t_v4f, o[p++] = clean, o[p++] = crgb, o[p++] = val, o[p++] = 0, o[p++] = 1, o[p++] = 2, o[p++] = 6;
+                o[p++] = 3u << 16 | 62u, o[p++] = ov, o[p++] = clean;
+            }
+        }
+        memcpy(o + p, w + i, len * 4), p += len, i += len;
+    }
+    o[3] = bound;
+    *out_n = p;
     return o;
 }
 
@@ -776,30 +896,41 @@ static uint32_t *spirv_add_outputs(const uint32_t *w, uint64_t n, uint32_t missi
     return o;
 }
 
-// Two fixes for what the translator declares but a shader does not use (NULL: nothing to change):
+// Fixes for what the translator emits vs Vulkan / NVN hardware semantics (NULL: nothing to change):
 //  - the fragment shader interlock capability and extension, which the translator adds to every fragment shader when the host
 //    reports interlock support (SpirvGenerator.cs) and vk_device.c does not enable; kept when the shader interlocks;
 //  - the CullDistance[1] member of gl_PerVertex next to ClipDistance[8] (Declarations.cs CreatePerVertexStructType):
 //    9 distances exceed maxCombinedClipAndCullDistances (8 on the RX 9070). The translator never accesses CullDistance; the
-//    member goes when it is the struct's last and no access chain selects it.
+//    member goes when it is the struct's last and no access chain selects it;
+//  - GLSL.std.450 FMin / FMax / FClamp (37 / 40 / 43) -> NMin / NMax / NClamp (79 / 80 / 81): Maxwell / Ampere FMNMX and
+//    saturation return the non-NaN operand (0 on saturate), whereas FMin / FMax / FClamp leave NaN results undefined.
 static uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
-    enum { OP_EXTENSION = 10, OP_CAPABILITY = 17, OP_MEMBER_NAME = 6, OP_EXECUTION_MODE = 16, OP_TYPE_ARRAY = 28,
-           OP_TYPE_STRUCT = 30, OP_CONSTANT = 43, OP_MEMBER_DECORATE = 72, OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66,
-           OP_BEGIN_INTERLOCK = 5364, OP_END_INTERLOCK = 5365, CAP_SAMPLE_INTERLOCK = 5363, CAP_PIXEL_INTERLOCK = 5378,
-           CAP_RATE_INTERLOCK = 5372, BUILTIN_CLIP = 3, BUILTIN_CULL = 4 };
+    enum { OP_EXTENSION = 10, OP_EXT_INST_IMPORT = 11, OP_EXT_INST = 12, OP_CAPABILITY = 17, OP_MEMBER_NAME = 6,
+           OP_EXECUTION_MODE = 16, OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30, OP_CONSTANT = 43, OP_MEMBER_DECORATE = 72,
+           OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66, OP_BEGIN_INTERLOCK = 5364, OP_END_INTERLOCK = 5365,
+           CAP_SAMPLE_INTERLOCK = 5363, CAP_PIXEL_INTERLOCK = 5378, CAP_RATE_INTERLOCK = 5372, BUILTIN_CLIP = 3, BUILTIN_CULL = 4 };
+    static int precise_mm = -1;
+    if (precise_mm < 0) {
+        const char *e = cfg_get("NX2NAVI_VK_PRECISE_MINMAX");
+        precise_mm = !(e && *e == '0');
+    }
     if (n < 5) return NULL;
     uint32_t bound = w[3] < (1u << 22) ? w[3] : (1u << 22);
     uint32_t *val = calloc(bound, sizeof *val), *elem = calloc(bound, sizeof *elem), *len = calloc(bound, sizeof *len),
              *pointee = calloc(bound, sizeof *pointee), *var_type = calloc(bound, sizeof *var_type);
     uint32_t *o = NULL;
-    int interlock_used = 0, interlock_declared = 0, cull_ok = 0;
+    int interlock_used = 0, interlock_declared = 0, cull_ok = 0, nminmax = 0;
+    uint32_t glsl_ext = 0;
     uint32_t cull_struct = 0, cull_member = 0, clip_member = ~0u, members = 0, member_types[8] = {0};
     if (!val || !elem || !len || !pointee || !var_type) goto out;
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, l = w[i] >> 16;
         if (!l || i + l > n) goto out;
         const uint32_t *a = w + i + 1;
-        if (op == OP_BEGIN_INTERLOCK || op == OP_END_INTERLOCK) interlock_used = 1;
+        if (op == OP_EXT_INST_IMPORT && l >= 5 && !strncmp((const char *)(a + 1), "GLSL.std.450", 13)) glsl_ext = a[0];
+        else if (precise_mm && op == OP_EXT_INST && l >= 5 && glsl_ext && a[2] == glsl_ext && (a[3] == 37 || a[3] == 40 || a[3] == 43))
+            nminmax++;
+        else if (op == OP_BEGIN_INTERLOCK || op == OP_END_INTERLOCK) interlock_used = 1;
         else if (op == OP_EXECUTION_MODE && l >= 3 && a[1] >= 5366 && a[1] <= 5371) interlock_used = 1;
         else if (op == OP_CAPABILITY && l >= 2 && (a[0] == CAP_PIXEL_INTERLOCK || a[0] == CAP_SAMPLE_INTERLOCK || a[0] == CAP_RATE_INTERLOCK))
             interlock_declared = 1;
@@ -827,7 +958,7 @@ static uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
         cull_ok = clip_n + cull_n > limit && clip_n <= limit;
     }
     int strip = interlock_declared && !interlock_used;
-    if (!strip && !cull_ok) goto out;
+    if (!strip && !cull_ok && !nminmax) goto out;
     o = malloc(n * 4);
     if (!o) goto out;
     uint64_t on = 5;
@@ -841,6 +972,11 @@ static uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
         if (cull_ok && (op == OP_MEMBER_DECORATE || op == OP_MEMBER_NAME) && l >= 3 && a[0] == cull_struct && a[1] == cull_member) drop = 1;
         if (!drop) {
             memcpy(o + on, w + i, l * 4);
+            if (precise_mm && op == OP_EXT_INST && l >= 5 && glsl_ext && a[2] == glsl_ext) {
+                if (a[3] == 37) o[on + 4] = 79;
+                else if (a[3] == 40) o[on + 4] = 80;
+                else if (a[3] == 43) o[on + 4] = 81;
+            }
             if (cull_ok && op == OP_TYPE_STRUCT && a[0] == cull_struct) o[on] = (l - 1) << 16 | op;   // last member gone
             on += op == OP_TYPE_STRUCT && cull_ok && a[0] == cull_struct ? l - 1 : l;
         }
@@ -1396,7 +1532,7 @@ typedef struct {                       // normalized: zero where the state is dy
     uint8_t attr_bind[32];
     uint8_t rate[17];                  // per binding: 0 unused, 1 vertex, 2 instance
     uint8_t indep;                     // P.indep when built: the probe draws through both layouts
-    uint8_t pad2[2];
+    uint16_t bz;                       // per colour output (2 bits): NVN ZERO_TIMES_ANYTHING_IS_ZERO guard mode
 } GKey;
 
 static int blendable(VkFormat f) {
@@ -1459,6 +1595,29 @@ static uint32_t target_wmask(const VkPipeState *s, int i) {
 
 uint32_t vk_pipeline_target_wmask(const VkPipeState *s, int i) { return target_wmask(s, i); }
 
+static uint16_t blend_zero_mask(const VkPipeState *s) {
+    static int bz_on = -1;
+    if (bz_on < 0) {
+        const char *e = cfg_get("NX2NAVI_BLEND_ZERO");
+        bz_on = !(e && *e == '0');
+    }
+    if (!bz_on || !s->fs) return 0;
+    uint16_t bz = 0;
+    int n = target_count(s);
+    for (uint32_t m = s->color.blend_en & 0xffu; m; m &= m - 1) {
+        int i = __builtin_ctz(m);
+        if (i >= n) break;
+        VkFormat f = target_format(s->color_fmt[i], NULL, NULL);
+        if (!blendable(f) || format_type(f) != GFX_TYPE_FLOAT) continue;
+        unsigned sr = s->blend[i].src_rgb;
+        uint16_t mode = (sr == NVN_BLEND_FUNC_SRC_ALPHA || sr == NVN_BLEND_FUNC_SRC_ALPHA_SATURATE) ? 1u
+                      : sr == NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA ? 2u
+                      : sr == NVN_BLEND_FUNC_ZERO ? 3u : 0u;
+        bz |= (uint16_t)(mode << (2 * i));
+    }
+    return bz;
+}
+
 static void gkey_fill(const VkPipeState *s, GKey *k) {
     memset(k, 0, sizeof *k);
     k->vs = s->vs, k->fs = s->fs, k->ts = s->ts, k->gs = s->gs;
@@ -1473,6 +1632,7 @@ static void gkey_fill(const VkPipeState *s, GKey *k) {
     k->topo_class = (uint8_t)topology_class(vk_pipeline_topology(s->prim));
     k->minus_w = s->depth_minus_w != 0;
     k->dsb = s->fs && P.f_dual_src && uses_src1(s);
+    k->bz = blend_zero_mask(s);
     k->fbl = s->fs ? s->feedback : 0;
     if (!P.dyn_clamp) k->clamp = s->depth_clamp && P.f_depth_clamp;
     if (!P.dyn_poly) k->poly_mode = (uint8_t)polygon_mode(s->poly.mode);
@@ -1572,6 +1732,14 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
             uint32_t *d = spirv_dual_source(fcode, fw, &n2);
             if (d) fcode = fpatched = d, fw = n2;
             else LOG_ONCE("vk_pipeline: SRC1 blend factors but the fragment shader writes no colour output 1");
+        }
+        if (k->bz && fcode) {
+            uint64_t n2 = 0;
+            uint32_t *bzp = spirv_blend_zero(fcode, fw, k->bz, &n2);
+            if (bzp) {
+                free(fpatched);
+                fcode = fpatched = bzp, fw = n2;
+            }
         }
         if (l->set1 || fs_off) {
             uint32_t *r = !fcode ? NULL : l->set1 ? spirv_set(fcode, fw, 1) : spirv_rebind(fcode, fw, fs_off);
@@ -1720,7 +1888,7 @@ static Lib *libs[LIB_BUCKETS];
 
 typedef struct { uint32_t kind, topo_class, attr_fmt[32], attr_off[32]; uint8_t attr_bind[32], rate[17], pad[3]; } ViKey;
 typedef struct { uint32_t kind, missing; const GfxShader *vs; uint8_t clamp, poly_mode, minus_w, pad; GfxShaderIo fin[32]; } PrKey;
-typedef struct { uint32_t kind; uint8_t dsb, samples, a2c, pad; const GfxShader *fs; } FsKey;
+typedef struct { uint32_t kind; uint8_t dsb, samples, a2c, pad; uint16_t bz, pad2; const GfxShader *fs; } FsKey;
 typedef struct { uint32_t kind; uint8_t n_color, samples, a2c, logic_op, blend_en, pad[3]; uint32_t color[8], depth, stencil, wmask;
                  uint8_t blend[8][6]; } FoKey;
 
@@ -1809,6 +1977,13 @@ static VkPipeline lib_create(int kind, const VkPipeState *s, const GKey *k, VkPi
             if (k->dsb && fcode) {
                 if ((d = spirv_dual_source(fcode, fw, &n2))) fcode = d, fw = n2;
                 else LOG_ONCE("vk_pipeline: SRC1 blend factors but the fragment shader writes no colour output 1");
+            }
+            if (k->bz && fcode) {
+                uint32_t *bzp = spirv_blend_zero(fcode, fw, k->bz, &n2);
+                if (bzp) {
+                    free(d);
+                    fcode = d = bzp, fw = n2;
+                }
             }
             patched = fcode ? spirv_set(fcode, fw, 1) : NULL;
             free(d);
@@ -1999,7 +2174,7 @@ static void lib_keys(const VkPipeState *s, const GKey *k, ViKey *v, PrKey *pk, F
     for (int i = 0; i < 32; i++)
         if (pk->missing >> i & 1) pk->fin[i] = fin[i];
     memset(fk, 0, sizeof *fk);
-    fk->kind = LIB_FS, fk->fs = s->fs, fk->dsb = k->dsb, fk->samples = k->samples, fk->a2c = k->a2c;
+    fk->kind = LIB_FS, fk->fs = s->fs, fk->dsb = k->dsb, fk->samples = k->samples, fk->a2c = k->a2c, fk->bz = k->bz;
     memset(ok, 0, sizeof *ok);
     ok->kind = LIB_FO, ok->n_color = k->n_color, ok->samples = k->samples, ok->a2c = k->a2c, ok->logic_op = k->logic_op;
     ok->blend_en = k->blend_en, ok->depth = k->depth, ok->stencil = k->stencil, ok->wmask = k->wmask;
@@ -3958,6 +4133,7 @@ static int selftest_record(const VkPipeState *s, VkPipeline pipe) {
                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(cb, &bi);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        if (P.f_depth_bounds) vkCmdSetDepthBoundsTestEnable(cb, VK_FALSE), vkCmdSetDepthBounds(cb, 0.0f, 1.0f);
         vk_pipeline_set_dynamic(cb, s);
         ok = vkEndCommandBuffer(cb) == VK_SUCCESS;
     }

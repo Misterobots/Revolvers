@@ -665,8 +665,16 @@ def step_compile(out, cache_dir, msys, jobs):
             fail(f'{exe} is in use: close the game and try again')
         state_link.write_text(link_key, encoding='utf-8')
     copy_if_changed(gen / 'romfs-index.bin', out / 'romfs-index.bin')
-    for name in ('nx2navi_xlate.exe', 'nx2navi_xlate.id', 'nx2navi_xlate_real.exe'):
-        copy_if_changed(KIT / 'bin' / name, out / name)
+    for name in (
+        'nx2navi_xlate.exe', 'nx2navi_xlate.id', 'nx2navi_xlate_real.exe',
+        'nxx_adapter.exe', 'dmsh_xlate.exe', 'dmsh_xlate.dll', 'dmsh_xlate.deps.json', 'dmsh_xlate.runtimeconfig.json',
+        'Ryujinx.Common.dll', 'Ryujinx.Graphics.Shader.dll', 'Spv.Generator.dll',
+        'Gommon.dll', 'Humanizer.dll', 'Microsoft.IO.RecyclableMemoryStream.dll', 'MsgPack.dll', 'System.CodeDom.dll',
+    ):
+        for src_dir in (KIT / 'bin', KIT.parent / 'sidecars'):
+            if (src_dir / name).is_file():
+                copy_if_changed(src_dir / name, out / name)
+                break
     if (KIT / 'bin' / 'amd_fidelityfx_vk.dll').is_file():   # FSR 3.1 (runtime/vk_ffx.cpp)
         copy_if_changed(KIT / 'bin' / 'amd_fidelityfx_vk.dll', out / 'amd_fidelityfx_vk.dll')
     say(f'  {EXE_NAME} {exe.stat().st_size / 1e6:.0f} MB; beside it: {", ".join(copy_dlls(exe, msys / "bin", out))}')

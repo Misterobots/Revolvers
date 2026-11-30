@@ -307,10 +307,8 @@ static void init_paths(void *param) {
     else if (root[0]) snprintf(xlate_exe, sizeof xlate_exe, "%s/build/xlate/nx2navi_xlate" PLAT_EXE_SUFFIX, root);
     if (cache_cfg && *cache_cfg && strlen(cache_cfg) < sizeof cache_dir) strcpy(cache_dir, cache_cfg);
     else if (exe_dir[0]) snprintf(cache_dir, sizeof cache_dir, "%s/shader-cache", exe_dir);
-    // Standalone Orbitals defaults for nx2navi_xlate.exe (env vars set by the caller still win).
+    // Standalone Orbitals defaults for nx2navi_xlate.exe (env vars set by the caller still win; identity uses nx2navi_xlate.id).
     static const struct { const char *k, *v; } xdef[] = {
-        {"NX2NAVI_XLATE_LOWER_STAGES", "vs,cs,ps"},
-        {"NX2NAVI_XLATE_ID", "nxx-raw10-ps74fix"},
         {"NX2NAVI_XLATE_NXX", "vs,cs,ps"},
         {"NX2NAVI_XLATE_NXX_RAW", "1"},
     };
@@ -1363,7 +1361,7 @@ static int req_init(Req *r, int stage, const uint8_t *control, const uint8_t *co
     r->stage_name = stage == GFX_STAGE_VS ? "vs" : stage == GFX_STAGE_FS ? "ps" : stage == GFX_STAGE_CS ? "cs"
                   : stage == GFX_STAGE_TS ? "ts" : stage == GFX_STAGE_MS ? "ms" : stage == GFX_STAGE_GS ? "gs" : NULL;
     if (!r->stage_name) return fail("stage is not translated", NULL), 0;
-    uint32_t c1_off;
+    uint32_t c1_off, explicit_c1 = 0;
     r->sm86 = is_nvn2(control);
     if (r->sm86) {
         // NVN2: the code (+0x38 bytes), alignment padding, then the c1 constants (jump tables of BRX, compiler
@@ -1372,6 +1370,7 @@ static int req_init(Req *r, int stage, const uint8_t *control, const uint8_t *co
         memcpy(&size, control + 0x38, 4), memcpy(&c1_start, control + 0x40, 4), memcpy(&c1_end, control + 0x44, 4);
         r->length = size, c1_off = size;
         if (c1_start >= size && c1_end >= c1_start && c1_end <= code_size) r->length = c1_end, c1_off = c1_start;
+        else if (c1 && c1_start >= size && c1_end > c1_start) explicit_c1 = c1_end - c1_start;
         r->skip = 0;
     } else {
         memcpy(&c1_off, control + 0x700, 4), memcpy(&r->length, control + 0x704, 4);
@@ -1379,7 +1378,7 @@ static int req_init(Req *r, int stage, const uint8_t *control, const uint8_t *co
     }
     uint64_t skip = r->skip;
     if (!code || r->length > code_size || c1_off > r->length || skip >= r->length) return fail("bad control section", NULL), 0;
-    r->c1_len = r->length - c1_off;
+    r->c1_len = explicit_c1 ? explicit_c1 : (r->length - c1_off);
     r->c1 = c1 ? c1 : code + c1_off;
     if (!build_code_hash(stage, control, code, r->length, r->c1, r->c1_len, r->code_hash))
         return fail("out of memory", NULL), 0;
@@ -1505,8 +1504,14 @@ static int in_load(const uint8_t iid[32], Inputs *in) {
     memcpy(&in->a, o, sizeof in->a), o += sizeof in->a;
     in->control = o, o += CONTROL_SIZE;
     in->code = o, o += h.length;
-    in->c1 = o;
-    in->buf = f, in->stage = (int)h.stage, in->length = h.length, in->c1_len = h.c1_len;
+    uint32_t c1_ok = h.c1_len > 0;
+    if (c1_ok && is_nvn2(in->control)) {
+        uint32_t sz, c1s, c1e;
+        memcpy(&sz, in->control + 0x38, 4), memcpy(&c1s, in->control + 0x40, 4), memcpy(&c1e, in->control + 0x44, 4);
+        if (c1s >= sz && c1e > c1s && c1e - c1s > h.c1_len) c1_ok = 0;
+    }
+    in->c1 = c1_ok ? o : NULL;
+    in->buf = f, in->stage = (int)h.stage, in->length = h.length, in->c1_len = c1_ok ? h.c1_len : 0;
     return 1;
 }
 
@@ -2192,9 +2197,16 @@ static void prep_worker(void *arg) {
             plat_inc64(&p->missing), plat_inc64(&p->done);
             continue;
         }
-        uint32_t st, len;
-        memcpy(&st, e->rec, 4), memcpy(&len, e->rec + 4, 4);
-        const uint8_t *control = e->rec + 44, *code = control + CONTROL_SIZE, *c1 = code + len;
+        uint32_t st, len, c1n;
+        memcpy(&st, e->rec, 4), memcpy(&len, e->rec + 4, 4), memcpy(&c1n, e->rec + 8, 4);
+        const uint8_t *control = e->rec + 44, *code = control + CONTROL_SIZE;
+        uint32_t c1_ok = c1n > 0;
+        if (c1_ok && is_nvn2(control)) {
+            uint32_t sz, c1s, c1e;
+            memcpy(&sz, control + 0x38, 4), memcpy(&c1s, control + 0x40, 4), memcpy(&c1e, control + 0x44, 4);
+            if (c1s >= sz && c1e > c1s && c1e - c1s > c1n) c1_ok = 0;
+        }
+        const uint8_t *c1 = c1_ok ? code + len : NULL;
         GfxShaderAnswers a;
         unpack_answers(r + 68, &a);
         const GfxShader *s = gfx_shader_get((int)st, control, code, len, c1, &a);

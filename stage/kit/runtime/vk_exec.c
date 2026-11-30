@@ -436,6 +436,10 @@ static VkImageView view_of(VkExec *ex, const VkExecTarget *t) {
     VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
     if (t->blocks) ci.pNext = &use;   // not the BC image's sampling and transfer usages
+    else if (t->img && (t->img->usage & VK_IMAGE_USAGE_STORAGE_BIT) && vk_storage_format(t->format) != t->format) {
+        use.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (t->img->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+        ci.pNext = &use;
+    }
     VkImageView view;
     if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS)
         rt_fatal("vk: render target view (format %d, %ux%u) could not be created", (int)t->format, t->width, t->height);
@@ -918,6 +922,10 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
             ex->dirty |= VK_EXEC_DIRTY_BLEND_CONST;
             break;
         case OP_DEPTH_CLAMP: ex->pipe.depth_clamp = ((const p_flag *)a)->value != 0; break;
+        case OP_DEPTH_BOUNDS:
+            ex->depth_bounds = *(const p_depth_bounds *)a;
+            ex->dirty |= VK_EXEC_DIRTY_DEPTH_BOUNDS;
+            break;
         case OP_RASTER_DISCARD: ex->pipe.raster_discard = ((const p_flag *)a)->value != 0; break;
         case OP_PRIM_RESTART: ex->prim_restart = *(const p_prim_restart *)a; break;
         case OP_COPY_STRIDE: ex->copy_stride = ((const p_copy_stride *)a)->stride; break;
