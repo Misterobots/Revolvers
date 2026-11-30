@@ -756,13 +756,13 @@ NVN_API(nvnQueueSubmitCommands) {
     // part of a frame drew with the next frame's data, distant characters wrote NaN and bloom spread it (white dialogue
     // frames, 3% of them in 100 s of dialogue; none with this wait, at the same 58-59 fps: the GPU is idle at that
     // point). Copies of the data at submit made it worse, a mix of two frames' versions.
-    // NX2NAVI_SUBMIT_FINISH=<mask>: bit i waits after the i-th submission of a frame (default 0x1); a plain 1 waits
-    // after every submission, 0 never.
+    // NX2NAVI_SUBMIT_FINISH=<mask>: bit i waits after the i-th submission of a frame (default 0: overlap CPU/GPU;
+    // ACQUIRE_WAIT=2 bounds latency); a plain 1 waits after every submission, 0 never.
     static long long finish_mask = -2;
     if (finish_mask == -2) {
         const char *e = cfg_get("NX2NAVI_SUBMIT_FINISH");
-        finish_mask = e && *e ? strtoll(e, NULL, 0) : 0;   // Orbitals default 0 (overlap CPU/GPU; ACQUIRE_WAIT=2 bounds latency)
-        if (e && *e && finish_mask == 1 && !(e[0] == '0' && (e[1] == 'x' || e[1] == 'X'))) finish_mask = -1;   // "1": all
+        finish_mask = e && *e ? strtoll(e, NULL, 0) : 0;
+        if (e && *e && finish_mask == 1 && !(e[0] == '0' && (e[1] == '0' || e[1] == 'x' || e[1] == 'X'))) finish_mask = -1;   // "1": all
     }
     int idx = nvn_submits_in_frame++;
     if (finish_mask && f && (finish_mask == -1 || (idx < 63 && (finish_mask >> idx & 1)))) gfx_backend()->fence_wait(f, UINT64_MAX);

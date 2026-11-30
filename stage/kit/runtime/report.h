@@ -22,3 +22,6 @@ int report_notice(char *out, size_t cap);
 int flight_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 size_t flight_deflate_raw(const uint8_t *src, size_t n, uint8_t *out);   // out: n * 9 / 8 + 64 bytes
 uint32_t flight_crc32(const uint8_t *p, size_t n);
+
+// vk_texture.c: the recent texture re-uploads as text (reuploads.txt); malloc'd, NULL when out of memory
+char *vk_texture_reuploads_text(void);

@@ -15,8 +15,6 @@
     "env": {
       "NX2NAVI_RETYPE": "1",
       "NX2NAVI_RETYPE_CS": "1",
-      "NX2NAVI_XLATE_LOWER_STAGES": "vs,cs,ps",
-      "NX2NAVI_XLATE_ID": "nxx-raw10-ps74fix",
       "NX2NAVI_XLATE_NXX": "vs,cs,ps",
       "NX2NAVI_XLATE_NXX_RAW": "1"
     }
@@ -28,8 +26,6 @@
     "env": {
       "NX2NAVI_RETYPE": "1",
       "NX2NAVI_RETYPE_CS": "1",
-      "NX2NAVI_XLATE_LOWER_STAGES": "vs,cs,ps",
-      "NX2NAVI_XLATE_ID": "nxx-raw10-ps74fix",
       "NX2NAVI_XLATE_NXX": "vs,cs,ps",
       "NX2NAVI_XLATE_NXX_RAW": "1"
     },
@@ -89,6 +85,15 @@
       "choices": [
         { "label": "30 fps", "set": { "frame rate.fps_limit": "30" } },
         { "label": "60 fps", "set": { "frame rate.fps_limit": "60" } }
+      ]
+    },
+    {
+      "id": "splitscreen",
+      "label": "Split-screen sides",
+      "group": "Controls",
+      "choices": [
+        { "label": "Maki Left / Omura Right", "set": { "input.swap_splitscreen": "0" } },
+        { "label": "Omura Left / Maki Right", "set": { "input.swap_splitscreen": "1" } }
       ]
     },
     {

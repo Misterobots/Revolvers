@@ -837,9 +837,19 @@ static void tab_screen(float scale) {
     opt_end();
 }
 
+static void row_swap_splitscreen(void) {
+    static const char *const vals[] = {"0", "1"};
+    static const char *const names[] = {"Maki Left / Omura Right", "Omura Left / Maki Right"};
+    opt_choice_list_text("NX2NAVI_SWAP_SPLITSCREEN", "Split-screen sides", vals, names, 2,
+                         "Choose which side of the screen Maki and Omura appear on during 2-player horizontal "
+                         "split-screen. Applies immediately without restarting, and moves outer-corner button prompts "
+                         "and world interaction markers to match.");
+}
+
 static void tab_game(float scale) {
     opt_begin("##game", scale);
     row_fps_limit();   // frame_rate.c: Ocarina steps by the clock, so the pacer alone sets its rate
+    row_swap_splitscreen();
     row_game_lang();
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("NX2NAVI_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
@@ -971,6 +981,7 @@ static void restart_confirm(void) {
 
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
+    row_swap_splitscreen();
     {
         static const char *const vals1[] = {"auto", "gamepad1", "gamepad2", "keyboard"};
         static const char *const names1[] = {"Auto", "Gamepad 1", "Gamepad 2", "Keyboard"};

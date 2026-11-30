@@ -63,8 +63,12 @@ typedef struct Tex {
     // a later CPU write uploads only the levels it rewrote (up_mask, 0: all). rendered: a render or storage write.
     uint8_t copy_dst, rendered, drop_logged, storage_written;
     uint32_t copied_mask;         // levels a GPU copy wrote that no upload has replaced since (their storage is stale)
+    uint32_t lv_hashed;           // bit lv: lv_hash[lv] holds the guest storage hash of level lv
+    uint64_t lv_hash[32];         // per-level guest storage hashes for copy_dst change detection
     uint32_t audit_mask;          // NX2NAVI_TEX_AUDIT: levels found differing from the storage at the last audit (+1)
     uint32_t up_mask;
+    uint64_t chash;               // content hash of guest storage on last whole upload (<= 4 MiB)
+    uint8_t has_chash;
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
@@ -97,6 +101,13 @@ static nvn_hmap samplers = {.klen = sizeof(samp_par)};
 static int nreleased;
 static Tex *rel_head, *rel_tail;   // released entries in release order (sweep_released drops from the head)
 static uint64_t n_uploads, n_reuploads;
+
+// The last re-uploads (a texture already uploaded, uploaded again from CPU memory), for the F8 report: which textures
+// the game rewrites on the CPU every frame (report.c reuploads.txt).
+#define RU_RING 1024
+static struct { uint64_t t_ns, addr, size; uint32_t fmt, w, h, n_up, wt; float ms; } ru_ring[RU_RING];
+static uint64_t ru_head;
+static PlatMutex ru_lock = PLAT_MUTEX_INIT;
 // Re-uploads since the last perf line (tex_lock): all, and those of textures a WriteTexels wrote since their last upload.
 static uint64_t ru_n, ru_bytes, ru_ns, ru_wt_n, ru_wt_bytes, ru_wt_ns;
 // NX2NAVI_TEX_ALIAS (default on; =0: a new image over live storage starts empty): a new descriptor over the storage of a
@@ -384,6 +395,17 @@ static int shadow_scale_of(const nvn_texdesc *d, const TexVkFormat *f, uint32_t 
     return d->width * (uint32_t)scale <= most ? scale : 1;
 }
 
+VkFormat vk_storage_format(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    default: return f;
+    }
+}
+
 // defer_init: the caller records the image's first transition (init_image or alias_copy).
 static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound, n_thick;
@@ -425,22 +447,25 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     if (!ds && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if ((d->flags & NVN_TEXTURE_FLAGS_IMAGE) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && samples == 1)
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageCreateFlags flags = ds ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // format-reinterpreting views
     // NVN2 titles (API 200+) number the texture flags differently: Ocarina's compute targets (the title movie's RGBA8
-    // frames) carry 0x1, NVN1's DISPLAY. Every single-sample colour texture whose format allows it can be a storage
-    // image there, so a compute write into one is never dropped.
-    if (rt_nvn_api_version[0] >= 200 && !ds && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && samples == 1)
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    // frames) carry 0x1, NVN1's DISPLAY. Every single-sample colour texture whose format (or UNORM counterpart for sRGB)
+    // allows it can be a storage image there, so a compute write into one is never dropped.
+    if (rt_nvn_api_version[0] >= 200 && !ds && samples == 1 && !(usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        VkFormat sf = vk_storage_format(f.vk);
+        if (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        else if (sf != f.vk && (features_of(sf) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT, flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
     // contact shadows (vk_contact.c) darken the game's B10G11R11 scene colour in place from a compute shader
     if (f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && samples == 1 &&
         (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && w >= 640 && vk_contact_strength())
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    VkImageCreateFlags flags = ds ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // format-reinterpreting views
-    // Cube compatible only for cube targets: the replay makes cube views of nothing else (vk_exec_draw.c get_view checks
-    // the image's own view type). The flag on every square array of 6+ layers changed how AMD's Windows driver lays such
-    // an image out, and terrain material arrays sampled through it came out in rainbow blocks that moved with the mip
-    // level (seen on an RX 580 and a 7800 XT).
+    // Cube compatible only for cube targets and 6-layer square colour 2D arrays (baked environment cubemaps):
+    // larger arrays on AMD Windows drivers stay 2D arrays only.
     if (type == VK_IMAGE_TYPE_2D && layers >= 6 && w == h && samples == 1 &&
-        (d->target == NVN_TEXTURE_TARGET_CUBEMAP || d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY))
+        (d->target == NVN_TEXTURE_TARGET_CUBEMAP || d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ||
+         (!ds && d->target == NVN_TEXTURE_TARGET_2D_ARRAY && layers == 6 && rt_knob("CUBE_ARRAYS", "1"))))
         flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     // NVN renders into a 3D texture slice by slice (a view's min layer is the depth plane, nvn_mtl.m), e.g. the
     // grading LUT of the menu background blur. Vulkan needs a 2D view of the slice for that.
@@ -563,6 +588,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->bound = e->bound_to != NULL;
     p->block_views = (uint8_t)block_views;
     p->fb_usage = (uint8_t)fb_usage;
+    p->cube_ok = (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
     p->scale = (uint8_t)scale;
 
     if (!defer_init) {
@@ -832,6 +858,19 @@ static void upload(Tex *e) {
         e->uploaded = 1;
         return;
     }
+    const uint64_t chash_cap = 4ull << 20;
+    uint64_t new_chash = 0;
+    int have_new_chash = 0;
+    if (!e->up_mask && e->t.L.size && e->t.L.size <= chash_cap) {
+        if (mem_read_hold(e->pub.addr, e->t.L.size)) {
+            new_chash = nvn_hm_hash(t->mem, (uint32_t)e->t.L.size);
+            have_new_chash = 1;
+            mem_read_release();
+            if (e->uploaded && !e->wt_n && e->has_chash && new_chash == e->chash) return;
+        }
+    } else if (e->up_mask) {
+        e->has_chash = 0;
+    }
     static __thread char ctx[160];   // what this thread copies, for a crash report
     snprintf(ctx, sizeof ctx, "texture upload %#llx (%llu bytes, fmt %#x %ux%u)", (unsigned long long)e->pub.addr,
              (unsigned long long)e->t.L.size, d->format, d->width, d->height);
@@ -983,6 +1022,13 @@ static void upload(Tex *e) {
     uint64_t dt = kern_now_ns() - u0;
     if (e->uploaded) {
         n_reuploads++, perf_count(PERF_CNT_TEX_REUP);
+        plat_mutex_lock(&ru_lock);
+        {
+            __typeof__(ru_ring[0]) *q = &ru_ring[ru_head++ % RU_RING];
+            q->t_ns = kern_now_ns(), q->addr = e->pub.addr, q->size = t->L.size, q->fmt = t->d.format;
+            q->w = t->d.width, q->h = t->d.height, q->n_up = e->n_up + 1, q->wt = e->wt_n, q->ms = (float)(dt / 1e6);
+        }
+        plat_mutex_unlock(&ru_lock);
         ru_n++, ru_bytes += t->L.size, ru_ns += dt;
         if (e->wt_n) {
             ru_wt_n++, ru_wt_bytes += t->L.size, ru_wt_ns += dt;
@@ -995,7 +1041,12 @@ static void upload(Tex *e) {
         n_uploads++, perf_count(PERF_CNT_TEX_UP);
     }
     e->wt_n = 0;
-    if (!e->up_mask) e->copied_mask = 0;   // a whole upload replaced every level
+    if (!e->up_mask) {
+        e->copied_mask = 0;   // a whole upload replaced every level
+        e->copy_dst = 0;
+        e->lv_hashed = 0;
+        if (have_new_chash) e->chash = new_chash, e->has_chash = 1;
+    }
     e->uploaded = 1;
     e->n_up++;
     perf_end(PERF_TEX, p0);
@@ -1030,19 +1081,46 @@ static int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
     return 0;
 }
 
-// A copy destination's levels whose own pages (pages wholly inside the level) were written after generation since; a
-// level with no page of its own counts when its shared pages were written, unless a GPU copy wrote it (the write was a
-// neighbour's, and its storage would replace the copy with stale bytes).
+static int tex_level_span(const Tex *e, uint32_t lv, uint64_t *a, uint64_t *b) {
+    if (lv >= e->pub.levels || lv >= 32) return 0;
+    *a = e->pub.addr + nvn_tex_level_offset(&e->t.d, lv);
+    *b = lv + 1 < e->pub.levels ? e->pub.addr + nvn_tex_level_offset(&e->t.d, lv + 1) : e->pub.addr + e->t.L.size;
+    return *b > *a && *b - *a <= (64ull << 20);
+}
+
+static int tex_level_hash(const Tex *e, uint32_t lv, uint64_t *out) {
+    uint64_t a, b;
+    if (!tex_level_span(e, lv, &a, &b) || !mem_read_hold(a, b - a)) return 0;
+    *out = nvn_hm_hash((const void *)(uintptr_t)a, (uint32_t)(b - a));
+    mem_read_release();
+    return 1;
+}
+
+static void tex_snapshot_levels(Tex *e, uint32_t force_mask) {
+    uint32_t levels = e->pub.levels < 32 ? e->pub.levels : 32;
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        if (!(force_mask >> lv & 1) && (e->lv_hashed >> lv & 1)) continue;
+        uint64_t h;
+        if (tex_level_hash(e, lv, &h)) e->lv_hash[lv] = h, e->lv_hashed |= 1u << lv;
+    }
+}
+
+// A copy destination's levels whose guest storage bytes changed since the level was uploaded or GPU-copied.
+// Per-level byte hashes catch sub-page mip tails (64x64..1x1) and unaligned 4 KiB mips while ignoring neighbour page writes.
 static uint32_t changed_levels(const Tex *e, uint32_t since) {
     uint32_t mask = 0, levels = e->pub.levels < 32 ? e->pub.levels : 32, tmp;
     for (uint32_t lv = 0; lv < levels; lv++) {
-        uint64_t a = e->pub.addr + nvn_tex_level_offset(&e->t.d, lv);
-        uint64_t b = lv + 1 < e->pub.levels ? e->pub.addr + nvn_tex_level_offset(&e->t.d, lv + 1) : e->pub.addr + e->t.L.size;
+        uint64_t a, b, h;
+        if (!tex_level_span(e, lv, &a, &b)) continue;
+        if (tex_level_hash(e, lv, &h)) {
+            if (!(e->lv_hashed >> lv & 1) || h != e->lv_hash[lv]) mask |= 1u << lv;
+            continue;
+        }
         uint64_t lo = (a + 0xfff) & ~0xfffull, hi = b & ~0xfffull;
         if (hi > lo) {
             if (vk_mem_changed(lo, hi - lo, since, &tmp) != 0) mask |= 1u << lv;
-        } else if (!(e->copied_mask >> lv & 1) && b > a && vk_mem_changed(a, b - a, since, &tmp) != 0) {
-            mask |= 1u << lv;   // no page of its own: its shared pages changed, and no GPU copy wrote it
+        } else if (!(e->copied_mask >> lv & 1) && vk_mem_changed(a, b - a, since, &tmp) != 0) {
+            mask |= 1u << lv;
         }
     }
     return mask;
@@ -1058,7 +1136,9 @@ static void upload_copy_dst(Tex *e, uint32_t since) {
     e->up_mask = m;
     upload(e);
     e->up_mask = 0;
+    tex_snapshot_levels(e, m);
     e->copied_mask &= ~m;
+    if (!e->copied_mask) e->copy_dst = 0, e->lv_hashed = 0;
 }
 
 // NX2NAVI_LOG_DROPPED=1 (diagnostic): a CPU write into a GPU-owned mirrored texture that was never rendered into, which
@@ -1291,7 +1371,19 @@ static Tex *entry_of(const tex_t *t) {
         n_site[1]++;
         tex_gen_bump(k.addr);
     }
-    if (e->released) e->released = 0, nreleased--, rel_unlink(e), n_site[2]++, tex_gen_bump(k.addr);
+    if (e->released) {
+        e->released = 0, nreleased--, rel_unlink(e), n_site[2]++, tex_gen_bump(k.addr);
+        if (e->pub.mirrored) {
+            uint32_t now = 0;
+            if (e->pub.gpu_owned && storage_rewritten(e, e->gpu_gen, &now) == 1) {
+                own_remove(e);
+                e->gpu_dirty = 0, e->pub.gpu_owned = 0, e->rendered = 0, e->storage_written = 0, e->drop_logged = 0;
+                e->copy_dst = 0, e->copied_mask = 0, e->lv_hashed = 0, e->has_chash = 0, e->uploaded = 0;
+            } else if (e->copy_dst) {
+                e->wgen = 0, e->checked = 0;   // force changed_levels hash check across all mips on next use
+            }
+        }
+    }
     e->t = *t;
     return e;
 }
@@ -1433,6 +1525,7 @@ static void gpu_written(const tex_t *t, int render) {
         !nvn_tex_is_linear(&e->t.d)) {
         make_fresh(e);
         e->copy_dst = 1;
+        tex_snapshot_levels(e, copy_level < 32 ? 1u << copy_level : 0);
         if (copy_level < 32) e->copied_mask |= 1u << copy_level;
         uint64_t f = vk_exec_recording_fence();
         if (f > e->wr_fence) e->wr_fence = f;
@@ -1448,6 +1541,7 @@ static void gpu_written(const tex_t *t, int render) {
 static void gpu_owned_locked(Tex *e) {
     {
         e->copy_dst = 0;
+        e->has_chash = 0;
         make_fresh(e);   // a partial render keeps what the storage held before
         e->pub.gpu_owned = 1;
         gw_note(e);
@@ -2693,4 +2787,45 @@ void vk_texture_shutdown(void) {
     rel_head = rel_tail = NULL;
     if (sinfo) memset(sinfo, 0, sizeof *sinfo << 20);   // no slot is registered: tokens 0
     unlock();
+}
+
+// report.c: the re-upload ring as text, most re-uploaded textures first, then the last 200 in order. Caller frees.
+char *vk_texture_reuploads_text(void) {
+    plat_mutex_lock(&ru_lock);
+    uint64_t n = ru_head < RU_RING ? ru_head : RU_RING, now = kern_now_ns(), total = ru_head;
+    __typeof__(ru_ring[0]) *c = malloc((n ? n : 1) * sizeof *c);
+    if (c)
+        for (uint64_t i = 0; i < n; i++) c[i] = ru_ring[(ru_head - n + i) % RU_RING];
+    plat_mutex_unlock(&ru_lock);
+    size_t cap = 64 * 1024 + n * 128, len = 0;
+    char *o = malloc(cap), *done = calloc(n ? n : 1, 1);
+    if (!o || !c || !done) return free(c), free(o), free(done), NULL;
+#define P(...) (len += (size_t)snprintf(o + len, cap - len, __VA_ARGS__), len = len < cap ? len : cap - 1)
+    P("# texture re-uploads: %llu since start, the last %llu below\n", (unsigned long long)total, (unsigned long long)n);
+    if (n) P("# window: the last %.1f s\n", (double)(now - c[0].t_ns) / 1e9);
+    P("\n## by texture, most re-uploaded first\naddr\tfmt\tw\th\tbytes\tcount\tuploads_total\twrite_texels\tms_total\n");
+    for (int rows = 0; rows < 64; rows++) {
+        uint64_t best = UINT64_MAX;
+        int bc = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            if (done[i]) continue;
+            int k = 0;
+            for (uint64_t j = i; j < n; j++) k += !done[j] && c[j].addr == c[i].addr;
+            if (k > bc) bc = k, best = i;
+        }
+        if (best == UINT64_MAX) break;
+        double ms = 0;
+        uint32_t nu = 0, wt = 0;
+        for (uint64_t j = best; j < n; j++)
+            if (!done[j] && c[j].addr == c[best].addr) ms += c[j].ms, nu = c[j].n_up, wt |= c[j].wt, done[j] = 1;
+        P("%#llx\t%#x\t%u\t%u\t%llu\t%d\t%u\t%u\t%.2f\n", (unsigned long long)c[best].addr, c[best].fmt, c[best].w,
+          c[best].h, (unsigned long long)c[best].size, bc, nu, wt, ms);
+    }
+    P("\n## the last re-uploads, oldest first\nago_ms\taddr\tfmt\tw\th\tbytes\tms\n");
+    for (uint64_t i = n > 200 ? n - 200 : 0; i < n; i++)
+        P("%.1f\t%#llx\t%#x\t%u\t%u\t%llu\t%.3f\n", (double)(now - c[i].t_ns) / 1e6, (unsigned long long)c[i].addr,
+          c[i].fmt, c[i].w, c[i].h, (unsigned long long)c[i].size, c[i].ms);
+#undef P
+    free(done), free(c);
+    return o;
 }

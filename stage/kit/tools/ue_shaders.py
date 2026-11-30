@@ -409,6 +409,44 @@ def prepare(build, romfs, exefs, exe, answers, keys=None, inputs=None, run=True,
     return r.returncode
 
 
+def prepare_all(build, romfs, exefs, exe, run=True, say=print, decoder=None):
+    """The default variant (prepare_shaders.DEFAULT: every texture slot 2D, float inputs and outputs) of every shader
+    in the game files, for the parts of the game no shader list covers yet. Writes only the seed files and the
+    preparation's own output (shader-prepared.bin, the shader cache): the shader-programs.bin / shader-answers.bin that
+    play records stay as they are. A variant the game binds differently is still translated when it is met, so this
+    makes the first play smoother where nobody has played, not free of stops. Returns the exit code."""
+    import time
+    import prepare_shaders as ps
+    build = Path(build)
+    t0 = time.monotonic()
+    shaders, _ = inventory(build, romfs, exefs, decoder or exe)   # decoder: an orbitals.exe with --oodle-serve
+    progs, recs = {}, []
+    for s in shaders.values():
+        if s['stage'] not in STAGES:
+            continue
+        stage, control = STAGES[s['stage']], s['control'][:0x880]
+        for h, (rec, _) in programs(s).items():
+            if h in progs:
+                continue
+            progs[h] = rec
+            recs.append(struct.pack('<I', stage) + h + bytes(32) + ps.answers(ps.DEFAULT, stage, control) + bytes([2]))
+    (build / 'seed-programs.bin').write_bytes(PRG_HEAD + struct.pack('<II', 1, 0) + b''.join(progs.values()))
+    (build / 'seed-answers.bin').write_bytes(ANS_HEAD + struct.pack('<II', 1, ps.ANS_REC) + b''.join(recs))
+    say(f'shaders: {len(shaders)} in the game files, {len(recs)} default variants seeded ({time.monotonic() - t0:.1f} s)')
+    if not run:
+        return 0
+    r = subprocess.run([str(build / exe), '--prepare-shaders'], cwd=str(build))
+    for _ in range(3):
+        if not r.returncode:
+            break
+        say(f'shaders: the preparation stopped (rc={r.returncode}); building again without the variants it was on')
+        r = subprocess.run([str(build / exe), '--warm-shaders'], cwd=str(build))
+    for seed in ('seed-programs.bin', 'seed-answers.bin'):
+        (build / seed).unlink(missing_ok=True)
+    say(f'shaders: {exe} --prepare-shaders rc={r.returncode}; {time.monotonic() - t0:.1f} s')
+    return r.returncode
+
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('build', type=Path)
@@ -419,6 +457,9 @@ if __name__ == '__main__':
     ap.add_argument('--keys', type=Path, help='a pipeline-keys.bin recorded in play')
     ap.add_argument('--inputs', type=Path, help='a stored-input list (--strip)')
     ap.add_argument('--no-run', action='store_true', help='write the files only')
+    ap.add_argument('--decoder', help='an orbitals.exe with --oodle-serve, for a build whose own is older')
+    ap.add_argument('--all', action='store_true',
+                    help='the default variant of every shader (seed files only; recorded files untouched)')
     ap.add_argument('--strip', type=Path, metavar='OUT',
                     help='developer: write the stored-input list of <build>/shader-cache/in to OUT and stop')
     a = ap.parse_args()
@@ -426,6 +467,8 @@ if __name__ == '__main__':
         print(f'{strip_inputs(a.build / "shader-cache" / "in", a.strip)} stored inputs -> {a.strip}')
         sys.exit(0)
     romfs, exefs = a.romfs or a.build / 'romfs', a.exefs or a.build / 'exefs'
+    if a.all:
+        sys.exit(prepare_all(a.build, romfs, exefs, a.exe, run=not a.no_run, decoder=a.decoder))
     if a.answers:
         sys.exit(prepare(a.build, romfs, exefs, a.exe, a.answers, a.keys, a.inputs, run=not a.no_run))
     shaders, odd = inventory(a.build, romfs, exefs, a.exe)
