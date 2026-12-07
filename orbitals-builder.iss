@@ -10,6 +10,14 @@
 AppId={{B7E41A92-8D3C-4E15-9F02-4A91D3C8E701}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppPublisher=Revolvers Contributors
+AppPublisherURL=https://github.com/Misterobots/Revolvers
+AppSupportURL=https://github.com/Misterobots/Revolvers/issues
+VersionInfoVersion={#MyAppVersion}.0.0
+VersionInfoCompany=Revolvers Contributors
+VersionInfoDescription=Orbitals PC Build-From-Dump Installer
+VersionInfoProductName=Revolvers ({#MyAppName})
+VersionInfoProductVersion={#MyAppVersion}.0.0
 DefaultDirName={sd}\Games\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
@@ -17,8 +25,8 @@ DirExistsWarning=no
 PrivilegesRequired=lowest
 OutputDir=dist
 OutputBaseFilename=Orbitals-Builder-Setup
-Compression=lzma2/max
-SolidCompression=yes
+Compression=lzma2/normal
+SolidCompression=no
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -32,9 +40,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-; Stage the clean build kit, open-source shader translator sidecars, and orchestrator into {tmp}
-; (automatically cleaned up when Setup exits)
-Source: "{#StageDir}\*"; DestDir: "{tmp}\orbitals-builder"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Stage the clean build kit, open-source shader translator sidecars, and orchestrator into {app}\_builder
+Source: "{#StageDir}\*"; DestDir: "{app}\_builder"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
@@ -42,11 +49,12 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -File ""{tmp}\orbitals-builder\install-orbitals.ps1"" -KitDir ""{tmp}\orbitals-builder\kit"" -SidecarDir ""{tmp}\orbitals-builder\sidecars"" -IniFile ""{tmp}\orbitals-builder\nx2navi.ini"" -OutDir ""{app}"" -SourceType {code:GetSourceType} -SourcePath ""{code:GetSourcePath}"""; StatusMsg: "Building Orbitals from your Switch 2 copy (this takes ~2-5 minutes)..."; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\_builder\install-orbitals.ps1"" -KitDir ""{app}\_builder\kit"" -SidecarDir ""{app}\_builder\sidecars"" -IniFile ""{app}\_builder\nx2navi.ini"" -OutDir ""{app}"" -SourceType {code:GetSourceType} -SourcePath ""{code:GetSourcePath}"""; StatusMsg: "Building Orbitals from your Switch 2 copy (this takes ~2-5 minutes)..."; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent; Check: BuiltExeExists
 
 [UninstallDelete]
 ; Remove generated PC build & extracted assets while preserving user saves (profile\) and settings (nx2navi.ini)
+Type: filesandordirs; Name: "{app}\_builder"
 Type: files; Name: "{app}\orbitals.exe"
 Type: files; Name: "{app}\*.dll"
 Type: files; Name: "{app}\*.exe"
