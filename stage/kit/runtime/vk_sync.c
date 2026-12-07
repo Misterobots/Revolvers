@@ -488,7 +488,12 @@ void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg) {
             queue = q, qcap = cap;
         }
     }
-    queue[qhead + qn++] = (Pending){fence, fn, arg};
+    int pos = qhead + qn++;
+    while (pos > qhead && queue[pos - 1].fence > fence) {
+        queue[pos] = queue[pos - 1];
+        pos--;
+    }
+    queue[pos] = (Pending){fence, fn, arg};
     // The completion thread sleeps only while nothing is issued beyond done: a callback for a later value (the replay's,
     // for the submission it records: counter reports, freed resources) becomes due through the submit, which wakes it.
     if (fence <= done) plat_cond_broadcast(&cv_work);

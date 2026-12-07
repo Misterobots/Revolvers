@@ -85,8 +85,8 @@ static void applet_proxy_handler(IpcSession *s, const IpcRequest *rq, IpcRespons
         IpcSession *o = stub_object(kinds[k].name);
         if (!o) { rs->result = IPC_R_UNKNOWN_COMMAND; return; }
         o->root = root;
-        if (!ipc_domain_add(root, o)) { free(o); rs->result = IPC_R_UNKNOWN_COMMAND; return; }
-        uint32_t id = (uint32_t)root->nobjects;
+        uint32_t id = ipc_domain_add(root, o);
+        if (!id) { free(o); rs->result = IPC_R_UNKNOWN_COMMAND; return; }
         IPC_OUT(rs, id);
         rs->domain = 1;
         rs->domain_objects = 1;
@@ -113,9 +113,8 @@ static void applet_stub_handler(IpcSession *s, const IpcRequest *rq, IpcResponse
         return;
     }
     if (common && rq->cmd == 0) {              // GetEventHandle: the applet state-changed event
-        if (!g_applet_event) ipc_applet_event_init();
-        s->event = g_applet_event;
-        rs->copy[rs->ncopy++] = s->event;
+        if (!g_applet_event_w) ipc_applet_event_init();
+        rs->copy[rs->ncopy++] = kern_event_readable(g_applet_event_w);
         rs->result = 0;
         return;
     }
@@ -168,6 +167,16 @@ static IpcSession *stub_object(const char *name) {
 }
 
 unsigned ipc_domain_add(IpcSession *domain, IpcSession *object) {
+    if (domain->nobjects == 0) {
+        domain->objects[0] = domain;
+        domain->nobjects = 1;
+    }
+    for (int i = 1; i < domain->nobjects; i++) {
+        if (!domain->objects[i]) {
+            domain->objects[i] = object;
+            return (unsigned)(i + 1);
+        }
+    }
     if (domain->nobjects >= (int)(sizeof domain->objects / sizeof *domain->objects)) return 0;
     domain->objects[domain->nobjects++] = object;
     return (unsigned)domain->nobjects;
@@ -185,8 +194,8 @@ static void applet_oe_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *
         proxy->handler = applet_proxy_handler;
         proxy->refs = 1;
         proxy->root = s;
-        if (!ipc_domain_add(s, proxy)) { free(proxy); rs->result = IPC_R_UNKNOWN_COMMAND; return; }
-        uint32_t id = (uint32_t)s->nobjects;   // the object's id inside the domain, written into the reply data
+        uint32_t id = ipc_domain_add(s, proxy);
+        if (!id) { free(proxy); rs->result = IPC_R_UNKNOWN_COMMAND; return; }
         IPC_OUT(rs, id);
         rs->domain = 1;
         rs->domain_objects = 1;
@@ -295,6 +304,16 @@ void ipc_handle_closed(int kind, void *obj) {
     IpcSession *s = obj;
     if (plat_dec32(&s->refs)) return;
     if (rt_trace & RT_TRACE_IPC) rt_log("ipc: %s closed", s->name);
+    if (s->is_domain) {
+        for (int i = 1; i < s->nobjects; i++) {
+            IpcSession *sub = s->objects[i];
+            s->objects[i] = NULL;
+            if (sub && sub != s && !plat_dec32(&sub->refs)) {
+                if (sub->close) sub->close(sub->state);
+                free(sub);
+            }
+        }
+    }
     if (s->close) s->close(s->state);
     free(s);
     plat_dec32(&g_live);
@@ -444,7 +463,7 @@ static void control(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         return;
     case 1: { // CopyFromCurrentDomain(object id): a handle to that object of the domain
         uint32_t id = rq->data_size >= 4 ? *(const uint32_t *)(const void *)rq->data : 0;
-        if (!id || id > (uint32_t)s->nobjects) { rs->result = IPC_R_UNKNOWN_COMMAND; return; }
+        if (!id || id > (uint32_t)s->nobjects || !s->objects[id - 1]) { rs->result = IPC_R_UNKNOWN_COMMAND; return; }
         IpcSession *o = s->objects[id - 1];
         plat_inc32(&o->refs);
         rs->move[rs->nmove++] = kern_handle_new(KERN_SESSION, o);
@@ -484,9 +503,19 @@ static void dispatch(IpcSession *s, uint32_t *m) {
             payload += 16;
             rs.domain = 1;
             uint32_t dcmd = dh[0] & 0xff, obj = dh[1];
-            if (dcmd == 2) return;   // CloseVirtualHandle: nothing to answer
+            if (dcmd == 2) {   // CloseVirtualHandle: reclaim sub-object slot
+                if (obj > 1 && obj <= (uint32_t)dom->nobjects && dom->objects[obj - 1]) {
+                    IpcSession *sub = dom->objects[obj - 1];
+                    dom->objects[obj - 1] = NULL;
+                    if (sub != dom && !plat_dec32(&sub->refs)) {
+                        if (sub->close) sub->close(sub->state);
+                        free(sub);
+                    }
+                }
+                return;
+            }
             if (obj == 0) obj = 1;   // this SDK addresses the domain's own object as 0
-            if (obj > (uint32_t)dom->nobjects) {
+            if (obj > (uint32_t)dom->nobjects || !dom->objects[obj - 1]) {
                 ipc_backtrace();
                 rt_fatal("ipc: %s domain object %u (of %d) does not exist [hdr %08x %08x %08x %08x] [msg %08x %08x %08x %08x]", s->name, obj, dom->nobjects, dh[0], dh[1], dh[2], dh[3], m[0], m[1], m[2], m[3]);
             }

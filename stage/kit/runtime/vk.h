@@ -311,10 +311,10 @@ uint64_t vk_mem_gen(void);
 // Page write generations over guest memory (mem_written_pages plus vk_guest_written). Returns 1 when a page of the
 // range was written after generation `since`, 0 when not, -1 when the range is not write-watched (treat as written);
 // *now is the generation to pass next time.
-int vk_mem_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+int vk_mem_changed(uint64_t addr, uint64_t size, uint64_t since, uint64_t *now);
 // The same answer from per-epoch write-watch snapshots of 2 MiB regions: no system call once the regions were queried in
 // this epoch (a guest submission). For checks that may see writes made during the epoch one epoch late.
-int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint32_t since, uint32_t epoch, uint32_t *now);
+int vk_mem_changed_snap(uint64_t addr, uint64_t size, uint64_t since, uint32_t epoch, uint64_t *now);
 void vk_mem_snap_stats(uint64_t *checks, uint64_t *calls, uint64_t *untracked);   // since the last call
 
 // Upload batch: one command buffer on gfx_queue that texture uploads and texel copies record into. begin/end bracket
@@ -332,7 +332,9 @@ uint64_t vk_upload_flush(int wait);
 // Deferred destruction: freed once the upload batches recorded so far and the timeline value last noted have completed.
 void vk_defer_image(VkImage img, VmaAllocation alloc);   // alloc NULL: vkDestroyImage only
 void vk_defer_view(VkImageView view);
+void vk_defer_bview(VkBufferView view);
 void vk_exec_image_gone(VkImage image);   // destroy_tex, texture lock held: the replay's views of image go with it
+void vk_exec_buffer_gone(VkBuffer buf, int immediate);   // purge cached texel buffer views of buf
 void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc);
 // ---- ASTC (vk_astc.c). NX2NAVI_ASTC = auto | gpu | native | cpu | check; see vk_astc.c.
 enum { VK_ASTC_CPU, VK_ASTC_GPU, VK_ASTC_NATIVE, VK_ASTC_CHECK };
@@ -425,7 +427,8 @@ int vk_sampler_slot_count_locked(void);
 // Bindless pools (vk_exec_draw.c, "texture and sampler pools"): set 2 of every pipeline layout. Shaders that index
 // the texture or sampler pool with handles from memory have their pool arrays moved there (vk_pipeline.c
 // spirv_pool_rebind); VK_POOL_KINDS image bindings, one per view kind, then the sampler pool.
-#define VK_POOL_TEX 32768                           // as the translator's Accessor.TexturePoolLength
+#define XLATE_POOL_TEX 32768                        // as the translator's Accessor.TexturePoolLength
+#define VK_POOL_TEX 65024                           // 16 * 65024 = 1,040,384 < 1,048,576 maxDescriptorSetUpdateAfterBindSampledImages
 #define VK_POOL_SAMP 4096                           // Accessor.SamplerPoolLength
 #define VK_POOL_KINDS 16                            // kind = depth * 8 + dim * 2 + arrayed, dim 1D 2D 3D CUBE
 extern volatile uint32_t vk_pool_kinds_used;        // bit k: a pipeline was made with a kind-k pool array
@@ -435,6 +438,7 @@ VkDescriptorSetLayout vk_empty_set_layout(void);    // set 1 of layouts without 
 // it returns for the caller to blit into the target; VK_NULL_HANDLE when it cannot. The caller binds its own compute
 // pipeline again afterwards.
 VkImage vk_tonemap_record(VkCommandBuffer cb, VkImage src, VkFormat sf, uint32_t dw, uint32_t dh);
+void vk_tonemap_image_gone(VkImage img);
 // What vk_texture_by_id(id) returns can change only when this does: the slot is registered again, or a texture entry at
 // its storage address is created, dropped, released or taken back into use. Unlocked; read it before the lookup it
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.

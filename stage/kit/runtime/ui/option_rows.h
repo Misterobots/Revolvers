@@ -36,6 +36,10 @@ void opt_text(UiTextId text, bool warn = false);
 // The return value of every row: true when it changed the setting this frame.
 // inverted: the row shows "on" while the key is 0 (a setting whose key names the opposite).
 bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted = false);
+bool opt_toggle_cfg_text(const char *key, const char *label, const char *desc, bool inverted = false);
+bool opt_slider_text(const char *key, const char *label, float lo, float hi, const char *desc, float step = 1,
+                     const char *fmt = "%g", const char *note = nullptr, const char *fallback = nullptr);
+bool opt_button_text(const char *id, const char *label, const char *desc, const char *value = "");
 // One name per value of the key's cfg_meta values list, in its order. When the key has no fixed default (an empty
 // def), names[0] is the automatic choice (the key unset) and names[1..] follow the values. note: a short line under
 // the value in place of the "default" mark (NULL: none).

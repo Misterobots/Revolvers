@@ -28,19 +28,24 @@
 typedef struct {
     uint64_t env;                    // guest jmp_buf address, 0 free
     void *thread;                    // Cpu.thread of the setjmp
+    uint64_t seq;                    // LRU sequence
     uint64_t x[12], sp;              // x19-x30, sp
     __uint128_t d[8];                // d8-d15 (the low halves are what the ABI keeps)
     PlatJmp frame;
 } JmpEnt;
 
-#define JMP_N 1024
-static JmpEnt jt[JMP_N];
+#define JMP_SETS 256
+#define JMP_WAYS 16
+static JmpEnt jt[JMP_SETS][JMP_WAYS];
+static uint64_t jt_seq;
 static PlatMutex jt_lock = PLAT_MUTEX_INIT;
 
 // Host function starts of the lifted code, sorted, with their guest starts: the guest function a host address runs.
 typedef struct { uintptr_t host; uint64_t guest; } Rev;
 static Rev *rev;
 static uint64_t nrev;
+static RtModule g_mods[MAX_MODULES];
+static int g_nmods;
 static volatile int32_t rev_ready;
 
 static int by_host(const void *a, const void *b) {
@@ -51,14 +56,13 @@ static int by_host(const void *a, const void *b) {
 static void rev_init(void) {
     plat_mutex_lock(&jt_lock);
     if (!rev_ready) {
-        static RtModule mods[MAX_MODULES];
-        int n = rt_linked_modules(mods, MAX_MODULES);
+        g_nmods = rt_linked_modules(g_mods, MAX_MODULES);
         uint64_t total = 0;
-        for (int i = 0; i < n; i++) total += mods[i].count;
+        for (int i = 0; i < g_nmods; i++) total += g_mods[i].count;
         rev = malloc((total ? total : 1) * sizeof *rev);
         if (!rev) rt_fatal("setjmp: out of memory");
-        for (int i = 0; i < n; i++)
-            for (uint64_t k = 0; k < mods[i].count; k++) rev[nrev++] = (Rev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
+        for (int i = 0; i < g_nmods; i++)
+            for (uint64_t k = 0; k < g_mods[i].count; k++) rev[nrev++] = (Rev){(uintptr_t)g_mods[i].fns[k], g_mods[i].addrs[k]};
         qsort(rev, nrev, sizeof *rev, by_host);
         __atomic_store_n(&rev_ready, 1, __ATOMIC_RELEASE);
     }
@@ -79,11 +83,8 @@ static uint64_t guest_of_host(uintptr_t rip) {
 
 // The guest start of the lifted function containing guest address a, 0 for none.
 static uint64_t guest_function_of(uint64_t a) {
-    static RtModule mods[MAX_MODULES];
-    static int n = -1;
-    if (n < 0) n = rt_linked_modules(mods, MAX_MODULES);
-    for (int i = 0; i < n; i++) {
-        const RtModule *m = &mods[i];
+    for (int i = 0; i < g_nmods; i++) {
+        const RtModule *m = &g_mods[i];
         if (a < m->base || a >= m->base + m->size || !m->count || a < m->addrs[0]) continue;
         uint64_t lo = 0, hi = m->count;
         while (hi - lo > 1) {
@@ -98,33 +99,39 @@ static uint64_t guest_function_of(uint64_t a) {
 
 static int is_caller(uintptr_t rip, void *arg) { return guest_of_host(rip) == *(const uint64_t *)arg; }
 
-static JmpEnt *slot_of(uint64_t env, int make) {
-    uint64_t h = (env * 0x9E3779B97F4A7C15ull) >> 54;   // 10 bits
-    for (int k = 0; k < JMP_N; k++) {
-        JmpEnt *e = &jt[(h + k) % JMP_N];
-        if (e->env == env) return e;
-        if (!e->env) {
-            if (!make) return NULL;
-            e->env = env;
-            return e;
-        }
-    }
+static JmpEnt *slot_find(uint64_t env) {   // jt_lock held
+    uint32_t s = (uint32_t)((env * 0x9E3779B97F4A7C15ull) >> 56) & (JMP_SETS - 1);
+    for (int w = 0; w < JMP_WAYS; w++)
+        if (jt[s][w].env == env) return &jt[s][w];
     return NULL;
+}
+
+static JmpEnt *slot_put(uint64_t env, void *thread, uint64_t cur_sp) {   // jt_lock held
+    uint32_t s = (uint32_t)((env * 0x9E3779B97F4A7C15ull) >> 56) & (JMP_SETS - 1);
+    JmpEnt *free_w = NULL, *lru = &jt[s][0];
+    for (int w = 0; w < JMP_WAYS; w++) {
+        JmpEnt *e = &jt[s][w];
+        if (e->env && e->thread == thread && e->sp < cur_sp) e->env = 0;   // unwound deeper guest frame
+        if (e->env == env) return e;
+        if (!e->env && !free_w) free_w = e;
+        if (e->seq < lru->seq) lru = e;
+    }
+    return free_w ? free_w : lru;
 }
 
 static void ov_setjmp(Cpu *c) {
     if (!__atomic_load_n(&rev_ready, __ATOMIC_ACQUIRE)) rev_init();
     uint64_t env = c->x[0];
     uint64_t caller = guest_function_of(c->x[30] - 4);   // the BL to setjmp sits just before the return address
-    JmpEnt e = {env, c->thread, {0}, c->sp, {0}, {0}};
+    JmpEnt e = {env, c->thread, 0, {0}, c->sp, {0}, {0}};
     for (int i = 0; i < 12; i++) e.x[i] = c->x[19 + i];
     for (int i = 0; i < 8; i++) e.d[i] = c->v[8 + i];
     if (!caller || !plat_frame_capture(&e.frame, is_caller, &caller))
         rt_fatal("setjmp: no host frame of the guest function %#llx that called it (lr %#llx)",
                  (unsigned long long)caller, (unsigned long long)c->x[30]);
     plat_mutex_lock(&jt_lock);
-    JmpEnt *s = slot_of(env, 1);
-    if (!s) rt_fatal("setjmp: more than %d buffers", JMP_N);
+    e.seq = ++jt_seq;
+    JmpEnt *s = slot_put(env, c->thread, c->sp);
     *s = e;
     plat_mutex_unlock(&jt_lock);
     c->x[0] = 0;
@@ -134,7 +141,7 @@ static void ov_longjmp(Cpu *c) {
     uint64_t env = c->x[0], val = (uint32_t)c->x[1];
     static _Thread_local JmpEnt e;   // the frame is resumed from here: not on the stack being abandoned
     plat_mutex_lock(&jt_lock);
-    JmpEnt *s = slot_of(env, 0);
+    JmpEnt *s = slot_find(env);
     if (s) e = *s;
     plat_mutex_unlock(&jt_lock);
     if (!s || e.thread != c->thread)

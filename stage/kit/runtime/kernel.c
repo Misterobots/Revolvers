@@ -1446,9 +1446,9 @@ static RtThread *thr_new(int prio, int core, uint64_t mask) {
     t->cur_core = -1;
     // TLR (0x200) and the "current thread object" the SDK reads through TLR+0x1F8, in one guest-visible block.
     t->tlr = mem_kernel_alloc(TLR_SIZE + THREAD_OBJ_SIZE, TLR_SIZE);
+    t->tls = mem_kernel_alloc(TLS_SIZE, 16);
     *(uint64_t *)(t->tlr + 0x1F8) = (uint64_t)(uintptr_t)(t->tlr + TLR_SIZE);
     *(uint64_t *)(t->tlr + 0x1F0) = (uint64_t)(uintptr_t)t->tls;   // the SDK reads the TLS pointer here and makes it TPIDR_EL0
-    t->tls = mem_kernel_alloc(TLS_SIZE, 16);
     c->tpidrro = (uint64_t)(uintptr_t)t->tlr;
     c->tpidr = (uint64_t)(uintptr_t)t->tls;
     c->excl_addr = ~0ull;
@@ -1639,10 +1639,13 @@ int kern_thread_state(uint32_t h) {
     return r;
 }
 
+static void se_drop_wh(uint32_t wh);
+
 // CloseHandle: an event goes with its last end; a thread object once it has also exited.
 static uint32_t handle_close(uint32_t h) {
     unsigned i = h - 0x1000;
     int ok = 0, kind = 0;
+    uint32_t closed_wh = 0;
     void *ipc = NULL;
     lock();
     if (i > 0 && i < MAX_H) {
@@ -1650,6 +1653,7 @@ static uint32_t handle_close(uint32_t h) {
         void *o = g_h[i].obj;
         if (type == O_EVENT_R || type == O_EVENT_W) {
             Event *e = o;
+            if (type == O_EVENT_W) closed_wh = h;
             if (--e->refs == 0) free(e);
             ok = 1;
         } else if (type == O_SESSION || type == O_TMEM) {
@@ -1668,6 +1672,7 @@ static uint32_t handle_close(uint32_t h) {
         }
     }
     unlock();
+    if (closed_wh) se_drop_wh(closed_wh);
     if (ipc) ipc_handle_closed(kind, ipc);
     return ok ? R_OK : R_BAD_HANDLE;
 }
@@ -1811,9 +1816,11 @@ int kern_svc(Cpu *c, uint32_t imm) {
             // ideal core of NCORE or more would reach GetCurrentProcessorNumber and the game's per-core arrays.
             if (core >= NCORE || (x[2] & ~CORE_MASK_ALL)) {
                 static int logged;
-                if (logged++ < 4)
+                if (logged < 4) {
+                    logged++;
                     rt_log("kernel: SetThreadCoreMask(%#x, core %d, mask %#llx) clamped to cores 0-%d", t->handle, core,
                            (unsigned long long)x[2], NCORE - 1);
+                }
                 if (core >= NCORE) core = mask ? __builtin_ctzll(mask) : MAIN_CORE;
             }
             if (core >= 0) t->core = core;
@@ -2045,8 +2052,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 if (sig_obj(hs[i], &bad)) idx = i;
             if (bad) {
                 static int logged;
-                if (rt_trace && logged++ < 4)
+                if (rt_trace && logged < 4) {
+                    logged++;
                     rt_logf("kernel: WaitSynchronizationN on a handle that is not waitable: %#x\n", hs[0]);
+                }
                 r = R_BAD_HANDLE;
                 break;
             }
@@ -2077,7 +2086,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             }
             {
                 static int logged;
-                if (rt_trace && logged++ < 3) {
+                if (rt_trace && logged < 3) {
+                    logged++;
                     char d[96];
                     rt_logf("kernel: first blocking wait: %d handle(s) %#x %#x lr %s\n", n,
                             n > 0 ? hs[0] : 0, n > 1 ? hs[1] : 0,
@@ -2113,7 +2123,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         x[0] = handle_close(h);
         if (x[0]) {
             static volatile int32_t bad;
-            if (__atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED) <= 12) {
+            if (__atomic_load_n(&bad, __ATOMIC_RELAXED) < 12 && __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED) <= 12) {
                 char at[160];
                 rt_logf("kernel: CloseHandle(%#x): not an open handle (lr %s)\n", h, ldr_describe(c->x[30], at, sizeof at));
             }
@@ -2185,12 +2195,23 @@ void kern_event_clear(uint32_t hw) {
 // (0 not initialised, 1 event, 2 inter-process event; nn::os::TryWaitSystemEvent aborts on 0) and closes both
 // handles, so a kept handle counts only while that byte is nonzero.
 #define SE_STATE 0x28
-static struct { uint64_t ev; uint32_t wh; } g_se[512];
-static int g_nse;
+typedef struct { uint64_t ev; uint32_t wh; } SeEnt;
+static SeEnt *g_se;
+static int g_nse, g_cse;
 static PlatMutex g_se_lock = PLAT_MUTEX_INIT;
 
 static int se_live(uint64_t ev) {
+    if (!ev || !plat_mem_readable(ev, SE_STATE + 1)) return 0;
     return __atomic_load_n((const uint8_t *)(uintptr_t)(ev + SE_STATE), __ATOMIC_RELAXED) != 0;
+}
+
+static void se_drop_wh(uint32_t wh) {
+    plat_mutex_lock(&g_se_lock);
+    for (int i = 0; i < g_nse;) {
+        if (g_se[i].wh == wh) g_se[i] = g_se[--g_nse];
+        else i++;
+    }
+    plat_mutex_unlock(&g_se_lock);
 }
 
 static uint32_t se_find(uint64_t ev) {
@@ -2219,11 +2240,40 @@ void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
     int i = 0;
     while (i < g_nse && g_se[i].ev != ev) i++;
     if (i == g_nse) {
-        if (g_nse == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
-        g_se[g_nse++].ev = ev;
+        for (int k = 0; k < g_nse;) {
+            if (!se_live(g_se[k].ev)) g_se[k] = g_se[--g_nse];
+            else k++;
+        }
+        if (g_nse == g_cse) {
+            int nc = g_cse ? g_cse * 2 : 512;
+            SeEnt *ns = realloc(g_se, (size_t)nc * sizeof *ns);
+            if (!ns) rt_fatal("kern_bind_system_event: out of memory");
+            g_se = ns, g_cse = nc;
+        }
+        i = g_nse++;
+        g_se[i].ev = ev;
     }
     g_se[i].wh = wh;
     plat_mutex_unlock(&g_se_lock);
+}
+
+void kern_unbind_system_event(Cpu *c, uint64_t ev, int destroy) {
+    if (!ev) return;
+    plat_mutex_lock(&g_se_lock);
+    for (int i = 0; i < g_nse;) {
+        if (g_se[i].ev == ev) g_se[i] = g_se[--g_nse];
+        else i++;
+    }
+    plat_mutex_unlock(&g_se_lock);
+    if (destroy && tcur && c && se_live(ev)) {
+        static uint64_t destroy_fn;
+        static int looked;
+        if (!looked) {
+            destroy_fn = ldr_symbol("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+            looked = 1;
+        }
+        if (destroy_fn) rt_call(c, destroy_fn, 1, ev);
+    }
 }
 
 // An event not bound yet is bound on the spot with manual clear, which needs a guest thread. A bound event the guest
@@ -2361,9 +2411,11 @@ void kern_fiber_initialize(Cpu *c) {
     f->host = plat_fiber_new(HOST_STACK, fiber_main, f);
     {
         static int logged;
-        if (logged++ < 6)
+        if (logged < 6) {
+            logged++;
             rt_log("kernel: InitializeFiber %#llx (stack %#llx+%#llx) on thread %#x", (unsigned long long)addr,
                    (unsigned long long)f->stack, (unsigned long long)f->size, tcur ? tcur->handle : 0);
+        }
     }
     if (!f->host) rt_fatal("kernel: cannot create a host fiber");
 }
@@ -2394,9 +2446,11 @@ void kern_fiber_switch(Cpu *c) {
     // original fiber for a null argument); Switch 2 titles use it to leave a fiber.
     if (!c->x[0]) {
         static int logged;
-        if (logged++ < 3)
+        if (logged < 3) {
+            logged++;
             rt_log("kernel: SwitchToFiber(nullptr) on thread %#x (on fiber %#llx)", t->handle,
                    (unsigned long long)(t->fiber ? t->fiber->addr : 0));
+        }
         if (t->fiber) fiber_switch_to(t, c, NULL);
         return;
     }

@@ -42,6 +42,11 @@ uint64_t nvn_new_serial(void) {
     return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
 }
 
+uint64_t nvn_new_prog_serial(void) {
+    static uint64_t n;
+    return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+}
+
 static uint64_t last_fence;
 uint64_t nvn_fence_last(void) { return __atomic_load_n(&last_fence, __ATOMIC_ACQUIRE); }
 
@@ -314,7 +319,7 @@ NVN_API(nvnDeviceSetDepthMode) {
     NVN_LOG("depth mode %s", m ? "near is 0 (as D3D and Vulkan)" : "near is -w (GL): vertex shaders map z to (z+w)/2");
 }
 // void nvnDeviceFinalizeCommandHandle(NVNdevice *d, NVNcommandHandle h)
-NVN_API(nvnDeviceFinalizeCommandHandle) { (void)c; }
+NVN_API(nvnDeviceFinalizeCommandHandle) { nvn_handle_finalize(arg_x(c, 1)); }
 
 // ---------- Memory pools
 // void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder *b)
@@ -337,6 +342,12 @@ NVN_API(nvnMemoryPoolInitialize) {
     NVN_BLOCKING();
     pool_t *o = arg_p(c, 0);
     const pool_builder_t *s = arg_p(c, 1);
+    if (o->magic == NVN_POOL_MAGIC && o->mem && o->size) {
+        if (pool_gpu_visible(o)) index_del(o);
+        nvn_tex_live_purge(o->mem, o->size);
+        gfx_backend()->pool_fini(o);
+        if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
+    }
     memset(o, 0, sizeof *o);
     o->magic = NVN_POOL_MAGIC;
     o->flags = s->flags;
@@ -372,6 +383,7 @@ NVN_API(nvnMemoryPoolFinalize) {
     pool_t *o = arg_p(c, 0);
     if (o->magic != NVN_POOL_MAGIC) return;
     if (pool_gpu_visible(o)) index_del(o);
+    nvn_tex_live_purge(o->mem, o->size);
     gfx_backend()->pool_fini(o);
     if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
     o->mem = o->game_mem;

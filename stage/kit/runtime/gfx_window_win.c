@@ -106,20 +106,83 @@ static void toggle_fullscreen(HWND h) {
     }
 }
 
-// The window size and fullscreen state last taken from the settings (window thread). apply_settings acts on a change of
-// either value only, so a window resized by hand keeps its size when another setting changes.
+// The window size, monitor, and fullscreen state last taken from the settings (window thread).
 static char g_applied_size[32];
+static char g_applied_mon[64];
 static int g_applied_fs;
+
+typedef struct { HMONITOR h; RECT rc; char name[64]; } MonEntry;
+static struct { MonEntry list[16]; int n; } g_mons;
+
+static BOOL CALLBACK enum_mon_cb(HMONITOR h, HDC dc, LPRECT rc, LPARAM data) {
+    (void)dc; (void)rc; (void)data;
+    if (g_mons.n >= 16) return FALSE;
+    MONITORINFOEXW mi = {.cbSize = sizeof mi};
+    if (!GetMonitorInfoW(h, (MONITORINFO *)&mi)) return TRUE;
+    MonEntry *e = &g_mons.list[g_mons.n++];
+    e->h = h;
+    e->rc = mi.rcMonitor;
+    int w = e->rc.right - e->rc.left, ht = e->rc.bottom - e->rc.top;
+    int primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    snprintf(e->name, sizeof e->name, "Monitor %d (%dx%d%s)", g_mons.n, w, ht, primary ? ", Primary" : "");
+    return TRUE;
+}
+
+static void refresh_monitors(void) {
+    g_mons.n = 0;
+    EnumDisplayMonitors(NULL, NULL, enum_mon_cb, 0);
+}
+
+int gfx_monitor_count(void) {
+    refresh_monitors();
+    return g_mons.n;
+}
+
+int gfx_monitor_name(int index, char *buf, size_t cap) {
+    if (!buf || !cap) return 0;
+    if (g_mons.n == 0) refresh_monitors();
+    if (index < 0 || index >= g_mons.n) return 0;
+    snprintf(buf, cap, "%s", g_mons.list[index].name);
+    return 1;
+}
+
+static void refresh_rate_update(HWND h, int force);
+
+static void move_to_monitor(HWND h, int mon_idx) {
+    refresh_monitors();
+    if (mon_idx < 0 || mon_idx >= g_mons.n) return;
+    RECT mr = g_mons.list[mon_idx].rc;
+    int mw = mr.right - mr.left, mh = mr.bottom - mr.top;
+    if (is_fullscreen(h)) {
+        SetWindowPos(h, HWND_TOP, mr.left, mr.top, mw, mh,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED | (g_background ? SWP_NOZORDER | SWP_NOACTIVATE : 0));
+    } else {
+        RECT wr;
+        GetWindowRect(h, &wr);
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        int x = mr.left + (mw - ww) / 2;
+        int y = mr.top + (mh - wh) / 2;
+        if (x < mr.left) x = mr.left;
+        if (y < mr.top) y = mr.top;
+        SetWindowPos(h, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    refresh_rate_update(h, 1);
+}
 
 static void note_applied(void) {
     snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("NX2NAVI_WINDOW_SIZE"));
+    const char *m = cfg_get("NX2NAVI_MONITOR");
+    snprintf(g_applied_mon, sizeof g_applied_mon, "%s", m ? m : "");
     g_applied_fs = cfg_fullscreen();
 }
 
-// Window thread: the window takes the size and fullscreen state of the settings when they changed. In fullscreen the
-// size goes into the placement restored when fullscreen ends.
+// Window thread: the window takes the size, monitor, and fullscreen state of the settings when they changed.
 static void apply_settings(HWND h) {
-    int size_changed = strcmp(cfg_value("NX2NAVI_WINDOW_SIZE"), g_applied_size) != 0, fs = cfg_fullscreen(), fs_changed = fs != g_applied_fs;
+    const char *mon_cfg = cfg_get("NX2NAVI_MONITOR");
+    const char *mon_str = mon_cfg ? mon_cfg : "";
+    int size_changed = strcmp(cfg_value("NX2NAVI_WINDOW_SIZE"), g_applied_size) != 0;
+    int mon_changed = strcmp(mon_str, g_applied_mon) != 0;
+    int fs = cfg_fullscreen(), fs_changed = fs != g_applied_fs;
     note_applied();
     if (size_changed) {
         int cw, ch, ow, oh;
@@ -136,6 +199,10 @@ static void apply_settings(HWND h) {
                 SetWindowPos(h, NULL, 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+    }
+    if (mon_changed && *mon_str) {
+        int idx = atoi(mon_str) - 1;
+        if (idx >= 0) move_to_monitor(h, idx);
     }
     if (fs_changed && fs != is_fullscreen(h)) {
         input_cursor_suspend(1);

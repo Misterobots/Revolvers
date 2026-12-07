@@ -32,6 +32,7 @@
 #include "audren.h"
 #include "host.h"
 #include "ipc.h"
+#include "ui/menu.h"
 
 #define MAX_FRAME 1024
 #define RING_FRAMES 16384            // output frames, about 340 ms at 48 kHz
@@ -78,10 +79,12 @@ static float host_volume(void) {
     static float v = 1.0f;
     static unsigned seen = ~0u;
     unsigned ver = cfg_version();
-    if (ver == seen) return v;
-    seen = ver;
-    double pct = cfg_double("NX2NAVI_VOLUME");
-    v = (float)((pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100);
+    if (ver != seen) {
+        seen = ver;
+        double pct = cfg_double("NX2NAVI_VOLUME");
+        v = (float)((pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100);
+    }
+    if (cfg_bool("NX2NAVI_MUTE_UNFOCUSED") && !gfx_window_focused()) return 0.0f;
     return v;
 }
 static unsigned audio_revision(const AudioRenderer *r) { unsigned byte = r->revision >> 24; return byte >= '0' ? byte - '0' : 0; }
@@ -973,8 +976,10 @@ void audio_device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) 
             uint32_t mine = kern_event_new(), expected = 0;
             if (__atomic_compare_exchange_n(&change_event, &expected, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 ev = mine;
-            else
-                ev = expected;   // the loser's event stays unused (no host-side close yet)
+            else {
+                kern_handle_close(mine);
+                ev = expected;
+            }
         }
         rs->copy[rs->ncopy++] = kern_event_readable(ev);
         return;
@@ -984,7 +989,17 @@ void audio_device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) 
     // IsActiveOutputDeviceEstimatedLowLatency (21). Command ids as the system answers them. The
     // device never changes and the host applies no auto-tuned volume, so the answers are "off" / "no".
     case 15: case 17: {   // Acquire...Notification -> a readable event that is never signalled
-        uint32_t ev = kern_event_new();
+        static uint32_t notif_ev;
+        uint32_t ev = __atomic_load_n(&notif_ev, __ATOMIC_ACQUIRE);
+        if (!ev) {
+            uint32_t mine = kern_event_new(), expected = 0;
+            if (__atomic_compare_exchange_n(&notif_ev, &expected, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ev = mine;
+            else {
+                kern_handle_close(mine);
+                ev = expected;
+            }
+        }
         rs->copy[rs->ncopy++] = kern_event_readable(ev);
         return;
     }
@@ -1053,7 +1068,21 @@ static void virtual_device_manager_handler(IpcSession *s, const IpcRequest *rq, 
         put_block(rq, rs, block, sizeof block);
         return;
     }
-    case 500: rs->copy[rs->ncopy++] = kern_event_readable(kern_event_new()); return;   // state change event
+    case 500: {   // state change event
+        static uint32_t dmg_ev;
+        uint32_t ev = __atomic_load_n(&dmg_ev, __ATOMIC_ACQUIRE);
+        if (!ev) {
+            uint32_t mine = kern_event_new(), expected = 0;
+            if (__atomic_compare_exchange_n(&dmg_ev, &expected, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ev = mine;
+            else {
+                kern_handle_close(mine);
+                ev = expected;
+            }
+        }
+        rs->copy[rs->ncopy++] = kern_event_readable(ev);
+        return;
+    }
     case 700: case 800: return;   // AttachStream / DetachStream
     default: {
         static volatile int32_t seen[64];
@@ -1119,7 +1148,8 @@ void audio_sysmix_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) 
 // signals the stream event; when the device falls more than 4 buffers behind, its queue is dropped (a gap in the
 // sound, not a slow game). 0: the device paces, as before.
 typedef struct { uint64_t guest, event; SDL_AudioStream *s; int bpf, capacity, started; float gain;
-                 int rate; uint64_t t0, written; SDL_TimerID timer; } HostStream;
+                 int rate; uint64_t t0, written; SDL_TimerID timer; unsigned cfg_seen; int last_muted;
+                 SDL_AudioSpec spec; } HostStream;
 static int hs_clock(void) { static int on = -1; if (on < 0) on = rt_knob("AUDIO_CLOCK", "1") != 0; return on; }
 static void hs_clock_reset(HostStream *h) { h->t0 = SDL_GetTicksNS(), h->written = 0; }
 static Uint32 SDLCALL hs_tick(void *user, SDL_TimerID id, Uint32 interval) {
@@ -1131,12 +1161,51 @@ static Uint32 SDLCALL hs_tick(void *user, SDL_TimerID id, Uint32 interval) {
 static HostStream hstreams[16];
 static PlatMutex hs_lock = PLAT_MUTEX_INIT;
 
+static SDL_AudioDeviceID pick_playback_device(void) {
+    const char *want = cfg_get("NX2NAVI_AUDIO_DEVICE");
+    if (!want || !*want) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    int count = 0;
+    SDL_AudioDeviceID *devs = SDL_GetAudioPlaybackDevices(&count);
+    SDL_AudioDeviceID chosen = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (devs) {
+        for (int i = 0; i < count; i++) {
+            const char *nm = SDL_GetAudioDeviceName(devs[i]);
+            if (nm && !strcmp(nm, want)) { chosen = devs[i]; break; }
+        }
+        SDL_free(devs);
+    }
+    return chosen;
+}
+
+int audio_device_count(void) {
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
+    int count = 0;
+    SDL_AudioDeviceID *devs = SDL_GetAudioPlaybackDevices(&count);
+    if (devs) SDL_free(devs);
+    return count;
+}
+
+int audio_device_name(int index, char *buf, size_t cap) {
+    if (!buf || !cap || index < 0) return 0;
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
+    int count = 0;
+    SDL_AudioDeviceID *devs = SDL_GetAudioPlaybackDevices(&count);
+    int ok = 0;
+    if (devs && index < count) {
+        const char *nm = SDL_GetAudioDeviceName(devs[index]);
+        if (nm) { snprintf(buf, cap, "%s", nm); ok = 1; }
+    }
+    if (devs) SDL_free(devs);
+    return ok;
+}
+
 static HostStream *hs_find(uint64_t g) {
     for (int i = 0; i < 16; i++) if (hstreams[i].guest == g && hstreams[i].s) return &hstreams[i];
     return NULL;
 }
 
 static float hs_volume(const HostStream *h) {
+    if (cfg_bool("NX2NAVI_MUTE_UNFOCUSED") && !gfx_window_focused()) return 0.0f;
     double pct = cfg_double("NX2NAVI_VOLUME");
     if (!cfg_get("NX2NAVI_VOLUME")) pct = 100;
     return h->gain * (float)((pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100);
@@ -1147,6 +1216,27 @@ static void SDLCALL hs_pulled(void *user, SDL_AudioStream *st, int additional, i
     (void)st, (void)additional, (void)total;
     uint64_t ev = (uint64_t)(uintptr_t)user;
     if (ev) kern_signal_system_event(ev);
+}
+
+void audio_apply_device(void) {
+    SDL_AudioDeviceID dev = pick_playback_device();
+    plat_mutex_lock(&hs_lock);
+    for (int i = 0; i < 16; i++) {
+        HostStream *h = &hstreams[i];
+        if (!h->s) continue;
+        SDL_AudioStream *ns = SDL_OpenAudioDeviceStream(dev, &h->spec, NULL, NULL);
+        if (!ns) continue;
+        SDL_AudioStream *old = h->s;
+        h->s = ns;
+        h->cfg_seen = ~0u;
+        SDL_SetAudioStreamGain(ns, hs_volume(h));
+        if (h->event) SDL_SetAudioStreamGetCallback(ns, hs_pulled, (void *)(uintptr_t)h->event);
+        if (h->started) SDL_ResumeAudioStreamDevice(ns);
+        SDL_DestroyAudioStream(old);
+    }
+    plat_mutex_unlock(&hs_lock);
+    const char *want = cfg_get("NX2NAVI_AUDIO_DEVICE");
+    rt_log("audio: switched playback device to %s", (want && *want) ? want : "System Default");
 }
 
 static int hs_open(Cpu *c, uint64_t guest, uint64_t event, uint64_t bytes, const uint32_t *fmt) {
@@ -1160,14 +1250,16 @@ static int hs_open(Cpu *c, uint64_t guest, uint64_t event, uint64_t bytes, const
     if (ch < 1 || ch > 8 || rate < 8000 || rate > 192000) { rt_log("audio: output stream format %d ch %d Hz refused", ch, rate); return 0; }
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { rt_log("audio: SDL audio init failed (%s)", SDL_GetError()); return 0; }
     SDL_AudioSpec spec = {f, ch, rate};
-    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(pick_playback_device(), &spec, NULL, NULL);
+    if (!st) st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!st) { rt_log("audio: output stream: no device (%s)", SDL_GetError()); return 0; }
     plat_mutex_lock(&hs_lock);
     HostStream *h = NULL;
     for (int i = 0; i < 16 && !h; i++) if (!hstreams[i].s) h = &hstreams[i];
     if (h) {
         int bpf = bps * ch;
-        *h = (HostStream){guest, event, st, bpf, bytes / bpf > 512 ? (int)(bytes / bpf) : 2048, 0, 1.0f, rate, 0, 0, 0};
+        *h = (HostStream){guest, event, st, bpf, bytes / bpf > 512 ? (int)(bytes / bpf) : 2048, 0, 1.0f, rate, 0, 0, 0,
+                          cfg_version(), 0, spec};
         hs_clock_reset(h);
         SDL_SetAudioStreamGain(st, hs_volume(h));
     }
@@ -1190,81 +1282,117 @@ static void ov_open_output_stream(Cpu *c) {      // (stream, buffer, size, name,
     ret_x(c, hs_open(c, arg_x(c, 0), 0, arg_x(c, 2), arg_p(c, 4)) ? 0 : AUD_R_OUTPUT_STREAM_UNAVAILABLE);
 }
 static void ov_os_start(Cpu *c) {
-    HostStream *h = hs_find(arg_x(c, 0));
-    if (h) h->started = 1, hs_clock_reset(h), SDL_ResumeAudioStreamDevice(h->s);
-    ret_x(c, 0);
-}
-static void ov_os_stop(Cpu *c) {
-    HostStream *h = hs_find(arg_x(c, 0));
-    if (h) h->started = 0, SDL_PauseAudioStreamDevice(h->s);
-    ret_x(c, 0);
-}
-static void ov_os_close(Cpu *c) {
     plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
-    if (h) { if (h->timer) SDL_RemoveTimer(h->timer); SDL_DestroyAudioStream(h->s); memset(h, 0, sizeof *h); }
+    if (h) h->started = 1, hs_clock_reset(h), SDL_ResumeAudioStreamDevice(h->s);
     plat_mutex_unlock(&hs_lock);
     ret_x(c, 0);
 }
+static void ov_os_stop(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
+    HostStream *h = hs_find(arg_x(c, 0));
+    if (h) h->started = 0, SDL_PauseAudioStreamDevice(h->s);
+    plat_mutex_unlock(&hs_lock);
+    ret_x(c, 0);
+}
+static void ov_os_close(Cpu *c) {
+    SDL_TimerID timer = 0;
+    SDL_AudioStream *st = NULL;
+    uint64_t ev = 0;
+    plat_mutex_lock(&hs_lock);
+    HostStream *h = hs_find(arg_x(c, 0));
+    if (h) {
+        timer = h->timer, st = h->s, ev = h->event;
+        memset(h, 0, sizeof *h);
+    }
+    plat_mutex_unlock(&hs_lock);
+    if (timer) SDL_RemoveTimer(timer);
+    if (st) SDL_DestroyAudioStream(st);
+    if (ev) kern_unbind_system_event(c, ev, 0);
+    ret_x(c, 0);
+}
 static void ov_os_purge(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
     if (h) SDL_ClearAudioStream(h->s), hs_clock_reset(h);
+    plat_mutex_unlock(&hs_lock);
     ret_x(c, 0);
 }
 static int hs_device_queued(HostStream *h) {
     int q = SDL_GetAudioStreamQueued(h->s);
     return q > 0 ? q / h->bpf : 0;
 }
-static int hs_queued(HostStream *h) {
+static int hs_queued(HostStream *h) {   // hs_lock held
     if (!hs_clock()) return hs_device_queued(h);
     if (!h->started) return 0;
-    uint64_t played = (SDL_GetTicksNS() - h->t0) * (uint64_t)h->rate / 1000000000ull;
+    uint64_t elapsed = SDL_GetTicksNS() - h->t0;
+    uint64_t played = (uint64_t)((unsigned __int128)elapsed * (uint64_t)h->rate / 1000000000ull);
     if (played >= h->written) { hs_clock_reset(h); return 0; }   // underrun: restart the clock
     uint64_t q = h->written - played;
     return q > (uint64_t)h->capacity ? h->capacity : (int)q;
 }
 static void ov_os_free(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
     int f = h ? h->capacity - hs_queued(h) : 0;
+    plat_mutex_unlock(&hs_lock);
     ret_x(c, (uint64_t)(uint32_t)(f > 0 ? f : 0));
 }
 static void ov_os_filled(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
-    ret_x(c, (uint64_t)(uint32_t)(h ? hs_queued(h) : 0));
+    int q = h ? hs_queued(h) : 0;
+    plat_mutex_unlock(&hs_lock);
+    ret_x(c, (uint64_t)(uint32_t)q);
 }
 static void ov_os_capacity(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
-    ret_x(c, (uint64_t)(uint32_t)(h ? h->capacity : 0));
+    int cap = h ? h->capacity : 0;
+    plat_mutex_unlock(&hs_lock);
+    ret_x(c, (uint64_t)(uint32_t)cap);
 }
 static void ov_os_write(Cpu *c) {
-    HostStream *h = hs_find(arg_x(c, 0));
     int frames = (int)arg_x(c, 2);
-    if (!h || frames <= 0 || !arg_p(c, 1)) { ret_x(c, 0); return; }
+    const void *src = arg_p(c, 1);
+    if (frames <= 0 || !src) { ret_x(c, 0); return; }
+    plat_mutex_lock(&hs_lock);
+    HostStream *h = hs_find(arg_x(c, 0));
+    if (!h) { plat_mutex_unlock(&hs_lock); ret_x(c, 0); return; }
     int room = h->capacity - hs_queued(h);
     if (frames > room) frames = room > 0 ? room : 0;
-    static unsigned seen = ~0u;   // the player's volume follows the menu
-    if (cfg_version() != seen) seen = cfg_version(), SDL_SetAudioStreamGain(h->s, hs_volume(h));
+    int muted = cfg_bool("NX2NAVI_MUTE_UNFOCUSED") && !gfx_window_focused();
+    if (cfg_version() != h->cfg_seen || muted != h->last_muted) {
+        h->cfg_seen = cfg_version();
+        h->last_muted = muted;
+        SDL_SetAudioStreamGain(h->s, hs_volume(h));
+    }
     if (frames && hs_clock()) {
         if (hs_device_queued(h) > 4 * h->capacity) SDL_ClearAudioStream(h->s);   // device far behind: drop, don't wait
         h->written += (uint64_t)frames;
     }
-    if (frames) SDL_PutAudioStreamData(h->s, arg_p(c, 1), frames * h->bpf);
+    if (frames) SDL_PutAudioStreamData(h->s, src, frames * h->bpf);
     static uint64_t total, nonzero_writes, writes;
     total += (uint64_t)frames, writes++;
     {   // diagnosis: whether the game writes sound (not silence) and the device drains it
-        const float *f = arg_p(c, 1);
+        const float *f = src;
         if (h->bpf == 8) for (int i = 0; i < frames * 2; i++) if (f[i] != 0) { nonzero_writes++; break; }
     }
     if (writes == 200 || writes % 6000 == 0)
         rt_log("audio: output stream: %llu writes, %llu frames (%.1f s), %llu with sound, %d frames queued",
                (unsigned long long)writes, (unsigned long long)total, total / 48000.0, (unsigned long long)nonzero_writes, hs_queued(h));
+    plat_mutex_unlock(&hs_lock);
     ret_x(c, (uint64_t)(uint32_t)frames);
 }
 static void ov_os_state(Cpu *c) {
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
-    ret_x(c, h && h->started ? 1 : 0);
+    int st = h && h->started ? 1 : 0;
+    plat_mutex_unlock(&hs_lock);
+    ret_x(c, st);
 }
 static void ov_os_gain(Cpu *c) {   // (stream, float gain in v0, TimeSpan)
+    plat_mutex_lock(&hs_lock);
     HostStream *h = hs_find(arg_x(c, 0));
     if (h) {
         float g;
@@ -1272,6 +1400,7 @@ static void ov_os_gain(Cpu *c) {   // (stream, float gain in v0, TimeSpan)
         h->gain = g < 0 ? 0 : g > 8 ? 8 : g;
         SDL_SetAudioStreamGain(h->s, hs_volume(h));
     }
+    plat_mutex_unlock(&hs_lock);
     ret_x(c, 0);
 }
 static void ov_os_stats(Cpu *c) { ret_x(c, 0); }

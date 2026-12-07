@@ -404,7 +404,7 @@ void nvn_pins_stats(uint64_t *live, uint64_t *freed) {
 // about 500 lookups per AddControlMemory under the exclusive lock (1.4.3 field: 53 calls a frame, 2 MiB ranges, 3.7
 // copies per page), and the recording threads waited on it.
 // deferred: 0 unknown, 1 none, 2 some; pins: texture pins its ops name, counted in their refs (pin_refs)
-typedef struct { uint64_t magic, bytes, made_at, used_at, deferred, pins; } copy_prefix;
+typedef struct { uint64_t magic, bytes, made_at, used_at, deferred, pins, ctl_page, has_page; } copy_prefix;
 _Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
 typedef struct { uintptr_t lo, hi; uint8_t *copy; } cmd_copy;
 typedef struct { cmd_copy *v; uint32_t n, cap; } copy_bucket;
@@ -507,24 +507,58 @@ static void copy_add(uintptr_t lo, uintptr_t hi, uint8_t *copy) {
     uintptr_t page = lo >> COPY_PAGE_SHIFT;
     plat_mutex_lock(&copy_lock);
     pf->made_at = nsubmits;
-    copy_bucket *b = nvn_hm_get(&copy_pages, &page);
-    if (!b) {
-        b = calloc(1, sizeof *b);
-        if (!b) rt_fatal("nvn: command copy index");
-        nvn_hm_put(&copy_pages, &page, b);
+    pf->ctl_page = page;
+    pf->has_page = hi > lo;
+    if (hi > lo) {
+        copy_bucket *b = nvn_hm_get(&copy_pages, &page);
+        if (!b) {
+            b = calloc(1, sizeof *b);
+            if (!b) rt_fatal("nvn: command copy index");
+            nvn_hm_put(&copy_pages, &page, b);
+        }
+        if (b->n == b->cap) {
+            b->cap = b->cap ? b->cap * 2 : 8;
+            b->v = realloc(b->v, b->cap * sizeof *b->v);
+            if (!b->v) rt_fatal("nvn: command copy index");
+        }
+        b->v[b->n++] = (cmd_copy){lo, hi, copy};
     }
-    if (b->n == b->cap) {
-        b->cap = b->cap ? b->cap * 2 : 8;
-        b->v = realloc(b->v, b->cap * sizeof *b->v);
-        if (!b->v) rt_fatal("nvn: command copy index");
-    }
-    b->v[b->n++] = (cmd_copy){lo, hi, copy};
     nvn_hm_put(&copy_live, &handle, pf);
     ncopies++;
     copy_bytes += pf->bytes;
     if (++copies_made % 20000 == 0)
         NVN_LOG("recording copies: %llu made, %llu live, %.1f MiB, submit %llu", (unsigned long long)copies_made,
                 (unsigned long long)ncopies, copy_bytes / 1048576.0, (unsigned long long)nsubmits);
+    plat_mutex_unlock(&copy_lock);
+}
+
+void nvn_handle_finalize(uint64_t handle) {
+    if (!handle) return;
+    uint64_t replayed = gfx_replayed_submits();
+    plat_mutex_lock(&copy_lock);
+    if (nzombies) zombie_sweep(replayed);
+    copy_prefix *pf = copy_find(handle);
+    if (pf) {
+        nvn_hm_del(&copy_live, &handle);
+        if (pf->has_page) {
+            uintptr_t pg = pf->ctl_page;
+            copy_bucket *b = nvn_hm_get(&copy_pages, &pg);
+            if (b) {
+                for (uint32_t i = 0; i < b->n; i++)
+                    if ((uintptr_t)b->v[i].copy == handle) { b->v[i] = b->v[--b->n]; break; }
+                if (!b->n) {
+                    nvn_hm_del(&copy_pages, &pg);
+                    free(b->v);
+                    free(b);
+                }
+            }
+        }
+        ncopies--;
+        copy_bytes -= pf->bytes;
+        pf->magic = 0;
+        if (pf->used_at > replayed) zombie_add(pf);
+        else copy_free(pf);
+    }
     plat_mutex_unlock(&copy_lock);
 }
 
@@ -640,19 +674,24 @@ NVN_API(nvnCommandBufferBeginRecording) {
     put_hdr(cmd_alloc(o, 8), OP_BEGIN, 8);
     o->hw_used -= 8;   // BEGIN and END have no hardware equivalent
     o->hw_start = o->hw_used;
-    if (!o->game_size) memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, MIN_COMMAND_SIZE);
+    if (!o->game_size || o->hw_used + MIN_COMMAND_SIZE > o->game_size) {
+        memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, MIN_COMMAND_SIZE);
+        o->rec_start = o->cmd_used;
+        o->hw_start = o->hw_used;
+    }
 }
 // NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer *cmd)
 NVN_API(nvnCommandBufferEndRecording) {
     cmd_t *o = cmd_of(c);
     if (!o->recording || !o->seg) rt_fatal("nvn: EndRecording on command buffer %p, which does not record", (void *)o);
-    if (!o->ctl_size) memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, MIN_CONTROL_SIZE);
+    if (!o->ctl_size || o->ctl_used + CTL_PER_RECORDING > o->ctl_size)
+        memory_event(c, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, MIN_CONTROL_SIZE);
     put_hdr(cmd_alloc(o, 8), OP_END, 8);
     o->hw_used -= 8;
     o->recording = 0;
     uint8_t *copy = flatten_recording(o->seg, (size_t)(o->cur - o->seg));
-    // Finalizing the recorder does not retire its handle; only reusing the control memory it was recorded in does.
-    uintptr_t lo = (uintptr_t)o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
+    // Finalizing the recorder does not retire its handle; reusing the control memory or DeviceFinalizeCommandHandle does.
+    uintptr_t lo = o->ctl ? (uintptr_t)o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0) : 0;
     uintptr_t hi = o->ctl ? lo + 1 : 0;
     o->ctl_used += CTL_PER_RECORDING;
     copy_add(lo, hi, copy);
@@ -881,7 +920,17 @@ NVN_API(nvnCommandBufferSetRenderEnableConditional) {
 }
 // void nvnCommandBufferBindProgram(NVNcommandBuffer *cmd, const NVNprogram *program, int stages)
 NVN_API(nvnCommandBufferBindProgram) {
-    *REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){arg_p(c, 1), (int)arg_x(c, 2)};
+    const prog_t *pr = arg_p(c, 1);
+    p_bind_program *r = REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program);
+    memset(r, 0, sizeof *r);
+    r->prog = pr;
+    r->stages = (int32_t)arg_x(c, 2);
+    if (pr && pr->magic == NVN_PROG_MAGIC) {
+        r->has_snap = 1;
+        r->snap_n = pr->nstage <= 6 ? pr->nstage : 6;
+        r->snap_serial = pr->serial;
+        if (r->snap_n) memcpy(r->snap_sd, pr->sd, r->snap_n * sizeof *r->snap_sd);
+    }
 }
 // void nvnCommandBufferBind{Blend,Color,ChannelMask,Multisample,Polygon,DepthStencil}State(NVNcommandBuffer *cmd,
 // const NVN*State *state): the state object's bytes are copied (p_bind_state.kind order)
@@ -1233,8 +1282,8 @@ NVN_API(nvnCommandBufferSetPatchSize) { (void)c; }
 static uint64_t def_reads, def_changed, n_clones;
 
 // Syncs fenced by the command buffers of the submit being prepared on this thread (nvn_submit_fence_syncs).
-static _Thread_local sync_t *pend_sync[512];
-static _Thread_local int npend_sync;
+static _Thread_local sync_t **pend_sync;
+static _Thread_local int npend_sync, cap_pend_sync;
 
 void nvn_submit_fence_syncs(uint64_t fence) {
     for (int i = 0; i < npend_sync; i++) pend_sync[i]->fence = fence;
@@ -1262,7 +1311,15 @@ static int resolve_deferred(const uint8_t *p, int depth) {   // returns the numb
         } else if (h.op == OP_FENCE_SYNC) {
             p_fence_sync fs;
             memcpy(&fs, p + 8, sizeof fs);
-            if (fs.sync && npend_sync < 512) pend_sync[npend_sync++] = fs.sync;
+            if (fs.sync) {
+                if (npend_sync == cap_pend_sync) {
+                    int ncap = cap_pend_sync ? cap_pend_sync * 2 : 512;
+                    sync_t **ns = realloc(pend_sync, (size_t)ncap * sizeof *ns);
+                    if (!ns) rt_fatal("nvn: out of memory (pending syncs)");
+                    pend_sync = ns, cap_pend_sync = ncap;
+                }
+                pend_sync[npend_sync++] = fs.sync;
+            }
         } else if (h.op == OP_BIND_TEX || h.op == OP_BIND_IMG || h.op == OP_BIND_SAMP) {
             p_bind_handles *b = (p_bind_handles *)(uintptr_t)(p + 8);
             if (b->src && b->n > 0 && b->n <= 32) {

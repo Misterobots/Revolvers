@@ -121,6 +121,8 @@ typedef struct { uint8_t type, comps, packed; } GfxShaderIo;   // GFX_TYPE_*, co
 int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX_STAGE_FS or GFX_STAGE_CS
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res
 uint32_t gfx_shader_slot_mask(const GfxShader *s);                    // texture/image slots whose type its translation read
+uint64_t gfx_shader_spirv_hash(const GfxShader *s);                   // FNV-1a 64-bit hash over the in-memory SPIR-V bytes
+int gfx_shader_has_retype(const GfxShader *s);                        // 1 if the shader has any c3+ guessed-2D tex or format-less img
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]);    // Input Locations (VS attributes, FS varyings) as a mask
 uint32_t gfx_shader_outputs(const GfxShader *s, GfxShaderIo io[32]);
 uint32_t gfx_shader_omap(const GfxShader *s);   // FS: colour components it writes, 4 bits per target (SPH omap); 0 unknown

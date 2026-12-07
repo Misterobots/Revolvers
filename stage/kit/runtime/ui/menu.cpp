@@ -462,7 +462,7 @@ extern "C" void menu_vk_release(void) {
 // NX2NAVI_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (NX2NAVI_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. nx2navi.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_COUNT };   // the options this port has
+enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_SYSTEM, TAB_COUNT };   // universal 5-tab PC menu
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -538,10 +538,33 @@ static void list_gpus(VkInstance inst) {
     g_gpu_n = (int)n;
 }
 
-// Window sizes: the common 16:9 sizes that fit the monitor, the 1920x1080 default and the current size.
-static const int kSizes[][2] = {{1280, 720}, {1366, 768}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3200, 1800},
-                                {3840, 2160}};
+// Window sizes: common 16:9, 16:10, 21:9, and 32:9 sizes that fit the monitor, plus 1920x1080 and the current size.
+static const int kSizes[][2] = {
+    {1280, 720}, {1280, 800}, {1366, 768}, {1600, 900}, {1680, 1050}, {1920, 1080}, {1920, 1200},
+    {2560, 1080}, {2560, 1440}, {2560, 1600}, {3200, 1800}, {3440, 1440}, {3840, 1080}, {3840, 1600},
+    {3840, 2160}, {5120, 1440}, {5120, 2160}
+};
 enum { MAX_SIZES = sizeof kSizes / sizeof *kSizes + 1 };
+
+static void row_monitor(void) {
+    int count = gfx_monitor_count();
+    if (count <= 0) return;
+    if (count > 16) count = 16;
+    static char vals_buf[16][8], names_buf[16][64];
+    const char *vals[17], *names[17];
+    vals[0] = "";
+    names[0] = "Auto (Current)";
+    for (int i = 0; i < count; i++) {
+        snprintf(vals_buf[i], sizeof vals_buf[i], "%d", i + 1);
+        if (!gfx_monitor_name(i, names_buf[i], sizeof names_buf[i]))
+            snprintf(names_buf[i], sizeof names_buf[i], "Monitor %d", i + 1);
+        vals[i + 1] = vals_buf[i];
+        names[i + 1] = names_buf[i];
+    }
+    if (opt_choice_list_text("NX2NAVI_MONITOR", "Display monitor", vals, names, count + 1,
+                             "Move the game window or borderless fullscreen output to a specific display immediately."))
+        gfx_window_apply_settings();
+}
 
 static void row_window_size(void) {
     int sz[MAX_SIZES][2], n = 0, mw = 0, mh = 0, cw = 0, ch = 0;
@@ -805,35 +828,105 @@ static void row_game_res(void) {
     opt_choice_list("NX2NAVI_GAME_RES", UI_MENU_GAME_RES, values, names, 5, UI_MENU_GAME_RES_DESC);
 }
 
+static void row_aniso(void) {
+    static const char *const vals[] = {"game", "2", "4", "8", "16"};
+    static const char *const names[] = {"Game default", "2x", "4x", "8x", "16x"};
+    opt_choice_list_text("NX2NAVI_ANISO", "Anisotropic filtering", vals, names, 5,
+                         "Improves texture sharpness on surfaces viewed at shallow angles. Applies live without restarting.");
+}
+
+static void row_color_calibration(void) {
+    static const char *const vals[] = {"default", "vivid", "clarity", "custom"};
+    static const char *const names[] = {"Game default", "Vivid (OLED)", "Clarity", "Custom"};
+    if (opt_choice_list_text("NX2NAVI_COLOR_PRESET", "Color profile", vals, names, 4,
+                             "Live SDR color calibration pass. Game default has zero GPU overhead.")) {
+        const char *const *p = vk_color_preset(cfg_value("NX2NAVI_COLOR_PRESET"));
+        if (p) {
+            opt_apply("NX2NAVI_COLOR_BRIGHTNESS", p[0]);
+            opt_apply("NX2NAVI_COLOR_CONTRAST", p[1]);
+            opt_apply("NX2NAVI_COLOR_SATURATION", p[2]);
+            opt_apply("NX2NAVI_COLOR_GAMMA", p[3]);
+        }
+    }
+    if (!strcmp(cfg_value("NX2NAVI_COLOR_PRESET"), "custom")) {
+        opt_slider_text("NX2NAVI_COLOR_BRIGHTNESS", "Brightness", -30, 30,
+                        "Adjust overall image brightness (-30 to +30).", 1, "%+.0f");
+        opt_slider_text("NX2NAVI_COLOR_CONTRAST", "Contrast", 70, 150,
+                        "Adjust image contrast percentage (100% = neutral).", 2, "%.0f %%");
+        opt_slider_text("NX2NAVI_COLOR_SATURATION", "Saturation", 50, 200,
+                        "Adjust color saturation percentage (100% = neutral).", 5, "%.0f %%");
+        opt_slider_text("NX2NAVI_COLOR_GAMMA", "Gamma", 0.8f, 1.2f,
+                        "Adjust mid-tone gamma curve (1.00 = neutral).", 0.02f, "%.2f");
+    }
+}
+
+static void row_ue_graphics(void) {
+    static const char *const res_vals[] = {"game", "720p", "1080p", "1440p", "2160p", "window"};
+    static const char *const res_names[] = {"Game default", "720p (1280x720)", "1080p (1920x1080)",
+                                            "1440p (2560x1440)", "4K (3840x2160)", "Native monitor"};
+    opt_choice_list_text("NX2NAVI_UE_RES", "Internal render resolution", res_vals, res_names, 6,
+                         "Target Unreal Engine internal resolution passed at launch (-ResX/-ResY). Takes effect after restart.");
+    opt_slider_text("NX2NAVI_UE_SCALE", "3D resolution scale", 50, 200,
+                    "Unreal Engine r.ScreenPercentage scaling (50% to 200%). Takes effect after restart.", 5, "%.0f %%");
+
+    static const char *const q_vals[] = {"game", "low", "medium", "high", "epic", "cinematic"};
+    static const char *const q_names[] = {"Game default", "Low", "Medium", "High", "Epic", "Cinematic"};
+    opt_choice_list_text("NX2NAVI_UE_QUALITY", "Graphics quality preset", q_vals, q_names, 6,
+                         "Overall Unreal Engine scalability preset (textures, shadows, GI, reflections, foliage). Takes effect after restart.");
+
+    static const char *const lvl_vals[] = {"game", "0", "1", "2", "3", "4"};
+    static const char *const lvl_names[] = {"Preset / Default", "Low", "Medium", "High", "Epic", "Cinematic"};
+    opt_choice_list_text("NX2NAVI_UE_AA", "Anti-aliasing quality", lvl_vals, lvl_names, 6,
+                         "Override Unreal Engine sg.AntiAliasingQuality. Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_SHADOWS", "Shadow quality", lvl_vals, lvl_names, 6,
+                         "Override Unreal Engine sg.ShadowQuality. Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_POSTPROCESS", "Post-processing quality", lvl_vals, lvl_names, 6,
+                         "Override Unreal Engine sg.PostProcessQuality. Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_EFFECTS", "Visual effects quality", lvl_vals, lvl_names, 6,
+                         "Override Unreal Engine sg.EffectsQuality. Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_VIEW_DIST", "View distance quality", lvl_vals, lvl_names, 6,
+                         "Override Unreal Engine sg.ViewDistanceQuality. Takes effect after restart.");
+
+    static const char *const tog_vals[] = {"game", "0", "1"};
+    static const char *const tog_names[] = {"Game default", "Off", "On"};
+    opt_choice_list_text("NX2NAVI_UE_MOTION_BLUR", "Motion blur", tog_vals, tog_names, 3,
+                         "Toggle Unreal Engine camera motion blur (r.MotionBlurQuality). Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_DOF", "Depth of field", tog_vals, tog_names, 3,
+                         "Toggle Unreal Engine depth of field (r.DepthOfFieldQuality). Takes effect after restart.");
+    opt_choice_list_text("NX2NAVI_UE_BLOOM", "Bloom", tog_vals, tog_names, 3,
+                         "Toggle Unreal Engine bloom post-process (r.BloomQuality). Takes effect after restart.");
+}
+
 static void tab_screen(float scale) {
     opt_begin("##screen", scale);
     opt_toggle("NX2NAVI_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+    row_monitor();
     row_window_size();
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("NX2NAVI_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
+    row_fps_limit();
     row_gpu();
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("NX2NAVI_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
     opt_group(UI_MENU_GRAPHICS);
-    // The game resolution needs the output and scene patch sets (resolution.c res_adjustable): Ocarina's build has
-    // none and always draws its own size, so the row would change nothing
     if (res_adjustable()) row_output_res();
-    // Widescreen needs the patch sets of recomp/patches-v111.txt (widescreen.c wide_available)
     static const UiTextId wide[] = {UI_MENU_GAME_ASPECT_16_9, UI_MENU_GAME_ASPECT_WINDOW, UI_MENU_GAME_ASPECT_21_9,
                                     UI_MENU_GAME_ASPECT_32_9};
     if (wide_available()) opt_choice("NX2NAVI_GAME_ASPECT", UI_MENU_GAME_ASPECT, wide, 4, UI_MENU_GAME_ASPECT_DESC);
     if (wide_available()) row_game_res();
     bool temporal_ok = res_adjustable() || wide_available();
+    if (!temporal_ok) row_ue_graphics();
     row_upscaling(temporal_ok);
     if (temporal_ok) row_framegen();
-    if (temporal_ok) row_hdr();
-    // The sharpening runs under FSR 1 (vk_fsr.c vk_fsr_record, RCAS) and FSR 3.1 (vk_ffx.cpp, its own RCAS); with
-    // bilinear or DLSS the slider would do nothing
     int dl = temporal_ok && cfg_bool("NX2NAVI_DLAA"), fsr3 = dl && !strcmp(cfg_value("NX2NAVI_TAA"), "fsr3");
     if (!fsr3 && (strcmp(cfg_value("NX2NAVI_UPSCALER"), "fsr") || dl)) opt_disable_next(UI_MENU_SHARPNESS_NEEDS_FSR);
     opt_slider("NX2NAVI_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
+    row_aniso();
     static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};
     opt_choice("NX2NAVI_ASPECT", UI_MENU_ASPECT, aspect, 2, UI_MENU_ASPECT_DESC);
+    opt_group_text("HDR & Color");
+    row_hdr();
+    row_color_calibration();
     opt_end();
 }
 
@@ -857,9 +950,32 @@ static void tab_game(float scale) {
     opt_end();
 }
 
+static void row_audio_device(void) {
+    int count = audio_device_count();
+    if (count > 16) count = 16;
+    static char dev_names[16][96];
+    const char *vals[17], *names[17];
+    vals[0] = "";
+    names[0] = "System default";
+    int n = 1;
+    for (int i = 0; i < count; i++) {
+        if (audio_device_name(i, dev_names[n - 1], sizeof dev_names[0])) {
+            vals[n] = dev_names[n - 1];
+            names[n] = dev_names[n - 1];
+            n++;
+        }
+    }
+    if (opt_choice_list_text("NX2NAVI_AUDIO_DEVICE", "Audio output device", vals, names, n,
+                             "Select which speakers or headphones receive game audio. Switches live without restarting."))
+        audio_apply_device();
+}
+
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
     opt_slider("NX2NAVI_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
+    row_audio_device();
+    opt_toggle_cfg_text("NX2NAVI_MUTE_UNFOCUSED", "Mute when unfocused",
+                        "Silence game audio automatically when Alt-Tabbed away while keeping audio clocks running.");
     if (menu_sound_available())
         opt_slider("NX2NAVI_MENU_SOUND_VOLUME", UI_MENU_MENU_SOUNDS, 0, 100, UI_MENU_MENU_SOUNDS_DESC, 5, "%.0f %%");
     static const UiTextId channels[] = {UI_MENU_CHANNELS_AUTO, UI_MENU_CHANNELS_STEREO, UI_MENU_CHANNELS_51};
@@ -1018,14 +1134,229 @@ static void tab_controls(float scale) {
                pad ? stick_note[0] : nullptr, "NX2NAVI_STICK_DEADZONE");
     opt_slider("NX2NAVI_RSTICK_DEADZONE", UI_MENU_RSTICK_DEADZONE, 0, 50, UI_MENU_STICK_DEADZONE_DESC, 1, "%.0f %%",
                pad ? stick_note[1] : nullptr, "NX2NAVI_STICK_DEADZONE");
-    opt_slider("NX2NAVI_STICK_SENS", UI_MENU_STICK_SENS, 0.1f, 3, UI_MENU_STICK_SENS_DESC, 0.05f, "%.2f");
+    opt_slider_text("NX2NAVI_TRIGGER_DEADZONE", "Trigger deadzone", 0, 50,
+                    "Minimum analog pull required for ZL and ZR triggers to register.", 1, "%.0f %%");
+    opt_slider_text("NX2NAVI_STICK_SENS", "Right stick sensitivity", 0.1f, 3.0f,
+                    "Live camera stick sensitivity multiplier applied to Player 1 and Player 2 right sticks.", 0.05f, "%.2fx");
+    opt_slider_text("NX2NAVI_STICK_SENS_X", "Stick X sensitivity", 0.1f, 3.0f,
+                    "Horizontal right-stick sensitivity multiplier (live).", 0.05f, "%.2fx");
+    opt_slider_text("NX2NAVI_STICK_SENS_Y", "Stick Y sensitivity", 0.1f, 3.0f,
+                    "Vertical right-stick sensitivity multiplier (live).", 0.05f, "%.2fx");
+    opt_toggle_cfg_text("NX2NAVI_INVERT_STICK_X", "Invert right stick X", "Invert horizontal camera stick axis (live).");
+    opt_toggle_cfg_text("NX2NAVI_INVERT_STICK_Y", "Invert right stick Y", "Invert vertical camera stick axis (live).");
+
+    opt_group_text("Mouse & Keyboard");
+    opt_slider_text("NX2NAVI_MOUSE_SENS", "Mouse camera sensitivity", 0.0f, 10.0f,
+                    "Mouse camera sensitivity (0 disables mouse camera). Applies live.", 0.25f, "%.2f");
+    opt_slider_text("NX2NAVI_MOUSE_SENS_X", "Mouse X sensitivity", 0.1f, 3.0f,
+                    "Horizontal mouse camera sensitivity multiplier (live).", 0.05f, "%.2fx");
+    opt_slider_text("NX2NAVI_MOUSE_SENS_Y", "Mouse Y sensitivity", 0.1f, 3.0f,
+                    "Vertical mouse camera sensitivity multiplier (live).", 0.05f, "%.2fx");
+    opt_toggle_cfg_text("NX2NAVI_INVERT_MOUSE_X", "Invert mouse X", "Invert horizontal mouse look (live).");
+    opt_toggle_cfg_text("NX2NAVI_INVERT_MOUSE_Y", "Invert mouse Y", "Invert vertical mouse look (live).");
+    opt_toggle_cfg_text("NX2NAVI_CONFINE_CURSOR", "Confine cursor to window",
+                        "Keep the mouse cursor inside the game window during gameplay (useful on multi-monitor setups).");
+    row_walk_key();
+    opt_slider_text("NX2NAVI_WALK_SCALE", "Walk speed scale", 0.2f, 0.9f,
+                    "Movement stick tilt while holding the walk modifier key.", 0.05f, "%.2f");
+
     binds_rows(scale);
     opt_end();
     binds_after_page();
 }
 
+// ---- Benchmark Mode (live frametime recorder & benchmark-report.json writer)
+enum { BENCH_MAX_SAMPLES = 36000 };   // up to 10 minutes at 60 fps
+static struct {
+    int active;
+    uint64_t start_ns, last_ns;
+    int count;
+    float ms[BENCH_MAX_SAMPLES];
+    float avg_fps, low1_fps, low01_fps, avg_ms, max_ms;
+    int has_result;
+    char summary[256];
+} g_bench;
+
+static int cmp_float_desc(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return fa < fb ? 1 : fa > fb ? -1 : 0;
+}
+
+static void bench_finish(const MenuTarget *t) {
+    g_bench.active = 0;
+    cfg_set("NX2NAVI_BENCHMARK", "0");
+    if (g_bench.count < 10) {
+        snprintf(g_bench.summary, sizeof g_bench.summary, "Benchmark cancelled (too few frames)");
+        g_bench.has_result = 1;
+        return;
+    }
+    double sum = 0.0;
+    float mx = 0.0f;
+    for (int i = 0; i < g_bench.count; i++) {
+        sum += g_bench.ms[i];
+        if (g_bench.ms[i] > mx) mx = g_bench.ms[i];
+    }
+    g_bench.avg_ms = (float)(sum / g_bench.count);
+    g_bench.max_ms = mx;
+    g_bench.avg_fps = g_bench.avg_ms > 0.001f ? 1000.0f / g_bench.avg_ms : 0.0f;
+
+    float *sorted = (float *)malloc(sizeof(float) * (size_t)g_bench.count);
+    if (sorted) {
+        memcpy(sorted, g_bench.ms, sizeof(float) * (size_t)g_bench.count);
+        qsort(sorted, (size_t)g_bench.count, sizeof(float), cmp_float_desc);
+        int i1 = g_bench.count / 100;
+        int i01 = g_bench.count / 1000;
+        if (i1 < 1) i1 = 1;
+        if (i01 < 1) i01 = 1;
+        double s1 = 0, s01 = 0;
+        for (int i = 0; i < i1; i++) s1 += sorted[i];
+        for (int i = 0; i < i01; i++) s01 += sorted[i];
+        float ms1 = (float)(s1 / i1), ms01 = (float)(s01 / i01);
+        g_bench.low1_fps = ms1 > 0.001f ? 1000.0f / ms1 : 0.0f;
+        g_bench.low01_fps = ms01 > 0.001f ? 1000.0f / ms01 : 0.0f;
+        free(sorted);
+    }
+    g_bench.has_result = 1;
+    snprintf(g_bench.summary, sizeof g_bench.summary,
+             "Avg %.1f FPS | 1%% Low %.1f | 0.1%% Low %.1f | Avg %.2f ms (Max %.1f ms, %d frames)",
+             g_bench.avg_fps, g_bench.low1_fps, g_bench.low01_fps, g_bench.avg_ms, g_bench.max_ms, g_bench.count);
+    rt_log("benchmark: %s", g_bench.summary);
+
+    FILE *f = fopen("benchmark-report.json", "w");
+    if (f) {
+        fprintf(f, "{\n");
+        fprintf(f, "  \"frames\": %d,\n", g_bench.count);
+        fprintf(f, "  \"avg_fps\": %.2f,\n", g_bench.avg_fps);
+        fprintf(f, "  \"low_1pct_fps\": %.2f,\n", g_bench.low1_fps);
+        fprintf(f, "  \"low_01pct_fps\": %.2f,\n", g_bench.low01_fps);
+        fprintf(f, "  \"avg_ms\": %.3f,\n", g_bench.avg_ms);
+        fprintf(f, "  \"max_ms\": %.3f,\n", g_bench.max_ms);
+        fprintf(f, "  \"window\": \"%ux%u\",\n", t ? t->width : 0u, t ? t->height : 0u);
+        fprintf(f, "  \"game_image\": \"%dx%d\",\n", t ? t->image_w : 0, t ? t->image_h : 0);
+        fprintf(f, "  \"upscaler\": \"%s\",\n", cfg_value("NX2NAVI_UPSCALER"));
+        fprintf(f, "  \"fps_limit\": \"%s\",\n", cfg_value("NX2NAVI_FPS_LIMIT"));
+        fprintf(f, "  \"ue_res\": \"%s\",\n", cfg_value("NX2NAVI_UE_RES"));
+        fprintf(f, "  \"ue_quality\": \"%s\",\n", cfg_value("NX2NAVI_UE_QUALITY"));
+        fprintf(f, "  \"aniso\": \"%s\"\n", cfg_value("NX2NAVI_ANISO"));
+        fprintf(f, "}\n");
+        fclose(f);
+    }
+}
+
+static void bench_tick(uint64_t now_ns, const MenuTarget *t) {
+    int want = cfg_bool("NX2NAVI_BENCHMARK");
+    if (want && !g_bench.active) {
+        g_bench.active = 1;
+        g_bench.start_ns = now_ns;
+        g_bench.last_ns = now_ns;
+        g_bench.count = 0;
+        g_bench.has_result = 0;
+        rt_log("benchmark: started (30 s auto-run or stop from System tab)");
+    } else if (!want && g_bench.active) {
+        bench_finish(t);
+        return;
+    }
+    if (!g_bench.active || g_open.load(std::memory_order_relaxed)) return;
+    if (g_bench.last_ns && now_ns > g_bench.last_ns && g_bench.count < BENCH_MAX_SAMPLES) {
+        float dt_ms = (float)(now_ns - g_bench.last_ns) / 1e6f;
+        if (dt_ms > 0.1f && dt_ms < 2000.0f) g_bench.ms[g_bench.count++] = dt_ms;
+    }
+    g_bench.last_ns = now_ns;
+    if (now_ns - g_bench.start_ns >= 30000000000ull) bench_finish(t);
+}
+
+static void bench_draw(const MenuTarget *t, float scale) {
+    if (!g_bench.active && !g_bench.has_result) return;
+    char txt[256];
+    if (g_bench.active) {
+        double el = (double)(plat_now_ns() - g_bench.start_ns) / 1e9;
+        double rem = el < 30.0 ? 30.0 - el : 0.0;
+        snprintf(txt, sizeof txt, "BENCHMARK  %.1fs left  |  %d frames", rem, g_bench.count);
+    } else {
+        snprintf(txt, sizeof txt, "BENCHMARK: %s", g_bench.summary);
+    }
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    ImVec2 sz = ImGui::CalcTextSize(txt);
+    float pad = 8 * scale;
+    ImVec2 p(12 * scale, 12 * scale);
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(10, 22, 42, 200), 6 * scale);
+    dl->AddRect(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), ImGui::GetColorU32(kGold), 6 * scale, 0, 1.2f * scale);
+    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 240, 210, 255), txt);
+}
+
+static bool g_reset_confirm_open;
+static void reset_all_settings(void) {
+    static const char *const kResetKeys[] = {
+        "FULLSCREEN", "MONITOR", "WINDOW_SIZE", "VK_PRESENT", "GPU_INDEX", "PERF_OVERLAY",
+        "UPSCALER", "SHARPNESS", "ANISO", "ASPECT", "HDR", "HDR_PEAK_NITS", "HDR_GAME_NITS", "HDR_UI_NITS",
+        "COLOR_PRESET", "COLOR_BRIGHTNESS", "COLOR_CONTRAST", "COLOR_SATURATION", "COLOR_GAMMA",
+        "UE_RES", "UE_SCALE", "UE_QUALITY", "UE_AA", "UE_SHADOWS", "UE_POSTPROCESS", "UE_EFFECTS",
+        "UE_VIEW_DIST", "UE_MOTION_BLUR", "UE_DOF", "UE_BLOOM",
+        "FPS_LIMIT", "LANG", "OPERATION_MODE", "ASSUME_FOCUS", "SWAP_SPLITSCREEN",
+        "VOLUME", "AUDIO_DEVICE", "AUDIO_CHANNELS", "MUTE_UNFOCUSED", "MENU_SOUND_VOLUME",
+        "PLAYER1", "PLAYER2", "PAD_LAYOUT", "MOTION", "RUMBLE_STRENGTH", "RUMBLE_CURVE", "RUMBLE_TRIGGERS",
+        "LSTICK_DEADZONE", "RSTICK_DEADZONE", "TRIGGER_DEADZONE", "STICK_SENS", "STICK_SENS_X", "STICK_SENS_Y",
+        "INVERT_STICK_X", "INVERT_STICK_Y", "MOUSE_SENS", "MOUSE_SENS_X", "MOUSE_SENS_Y",
+        "INVERT_MOUSE_X", "INVERT_MOUSE_Y", "CONFINE_CURSOR", "WALK_KEY", "WALK_SCALE",
+        "MENU_LANG", "DISCORD_RPC", "BENCHMARK"
+    };
+    cfg_reset(kResetKeys, (int)(sizeof kResetKeys / sizeof *kResetKeys));
+    cfg_save();
+    gfx_window_apply_settings();
+    audio_apply_device();
+}
+
+static void tab_system(float scale) {
+    opt_begin("##system", scale);
+    {
+        static const char *const ml_vals[] = {"", "en", "ru", "pt-BR", "zh-Hans"};
+        static const char *const ml_names[] = {"Auto (System)", "English", "Русский", "Português (BR)", "简体中文"};
+        opt_choice_list_text("NX2NAVI_MENU_LANG", "Menu language", ml_vals, ml_names, 5,
+                             "Language used by this PC settings overlay.");
+    }
+    opt_toggle_cfg_text("NX2NAVI_DISCORD_RPC", "Discord Rich Presence",
+                        "Show your current game session on Discord while playing (applies live).");
+
+    opt_group_text("Benchmark & Diagnostics");
+    if (opt_button_text("##bench_run", g_bench.active ? "Stop benchmark" : "Run 30s settings benchmark",
+                        "Measure real gameplay Avg FPS, 1% Low, 0.1% Low, and frametime variance, saving results to benchmark-report.json.",
+                        g_bench.active ? "Recording..." : (g_bench.has_result ? "Done" : "Start"))) {
+        if (g_bench.active) {
+            cfg_set("NX2NAVI_BENCHMARK", "0");
+        } else {
+            cfg_set("NX2NAVI_BENCHMARK", "1");
+            set_open(0);
+        }
+    }
+    if (g_bench.has_result) opt_text_str(g_bench.summary, false);
+    if (opt_button_text("##bug_report", "Save diagnostic report (F8)",
+                        "Capture a screenshot, recent logs, and system info into a diagnostic zip in the game folder.", "Save")) {
+        report_begin(0);
+        set_open(0);
+    }
+    if (opt_button_text("##reset_defaults", "Reset all settings to defaults",
+                        "Restore display, graphics, audio, and control settings in nx2navi.ini back to defaults.", "Reset")) {
+        g_reset_confirm_open = true;
+        ImGui::OpenPopup("##reset_confirm");
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##reset_confirm", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
+        g_modal = true;
+        ImGui::TextUnformatted("Reset all PC settings to their defaults?");
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel")) { ImGui::CloseCurrentPopup(); g_reset_confirm_open = false; }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset")) { reset_all_settings(); ImGui::CloseCurrentPopup(); g_reset_confirm_open = false; }
+        ImGui::EndPopup();
+    } else if (g_reset_confirm_open) {
+        g_reset_confirm_open = false;
+    }
+    opt_end();
+}
+
 static const char *tab_label(int k) {
-    static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND, UI_MENU_TAB_CONTROLS};
+    if (k == TAB_SYSTEM) return "System";
+    static const UiTextId kTabNames[4] = {UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND, UI_MENU_TAB_CONTROLS};
     return menu_text(kTabNames[k]);
 }
 static int g_tab;               // the tab shown
@@ -1134,6 +1465,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
             case TAB_GAME: tab_game(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
+            case TAB_SYSTEM: tab_system(scale); break;
             }
             ImGui::EndTabItem();
         }
@@ -1479,6 +1811,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (g_test.next_set < g_test.n_sets && frame >= g_test.sets[g_test.next_set].frame) test_apply_sets(frame);
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), t);
+    bench_tick(plat_now_ns(), t);
     amiibo_tick();
     bool open = g_open.load(std::memory_order_relaxed);
     if (!open) {
@@ -1489,7 +1822,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = 0;
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !report_notice_on()) {
+        } else if (!g_perf_mode && !report_notice_on() && !g_bench.active && !g_bench.has_result) {
             return 0;
         }
     }
@@ -1539,6 +1872,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     if (open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
+    bench_draw(t, scale);
     report_notice_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);

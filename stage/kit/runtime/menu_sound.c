@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <SDL3/SDL.h>
 
 #include "cfg.h"
 #include "fs.h"
@@ -112,6 +113,36 @@ static void load_one(int id) {
     sounds[id] = (Sound){pcm, frames};
 }
 
+static void synth_one(int id) {
+    // Subtle, clean procedural UI feedback tones at 48 kHz stereo when a title's RomFS has no .bwav UI sounds.
+    static const struct { float f0, f1; int ms; float amp; } spec[MENU_SOUND_COUNT] = {
+        [MENU_SOUND_OPEN]      = {520.0f, 780.0f, 55, 0.14f},
+        [MENU_SOUND_CLOSE]     = {660.0f, 440.0f, 55, 0.14f},
+        [MENU_SOUND_CURSOR]    = {880.0f, 920.0f, 22, 0.09f},
+        [MENU_SOUND_DECIDE]    = {660.0f, 990.0f, 48, 0.14f},
+        [MENU_SOUND_CANCEL]    = {480.0f, 320.0f, 48, 0.13f},
+        [MENU_SOUND_TAB_LEFT]  = {620.0f, 540.0f, 30, 0.10f},
+        [MENU_SOUND_TAB_RIGHT] = {540.0f, 660.0f, 30, 0.10f},
+    };
+    uint32_t frames = (uint32_t)(48 * spec[id].ms);
+    float *pcm = calloc((size_t)frames * 2, sizeof *pcm);
+    if (!pcm) return;
+    double phase = 0.0;
+    for (uint32_t i = 0; i < frames; i++) {
+        float t = (float)i / (float)frames;
+        float freq = spec[id].f0 + (spec[id].f1 - spec[id].f0) * t;
+        phase += 2.0 * 3.14159265358979323846 * freq / 48000.0;
+        float env = (t < 0.08f ? t / 0.08f : 1.0f) * (1.0f - t) * (1.0f - t);
+        float s = (float)sin(phase) * env * spec[id].amp;
+        pcm[2 * i] = s;
+        pcm[2 * i + 1] = s;
+    }
+    sounds[id] = (Sound){pcm, frames};
+}
+
+static int synth_mode;
+static SDL_AudioStream *ui_stream;
+
 static void load_all(void) {
     int expect = 0;
     if (!atomic_compare_exchange_strong(&loaded, &expect, 1)) return;
@@ -120,8 +151,14 @@ static void load_all(void) {
         load_one(i);
         n += sounds[i].pcm != NULL;
     }
+    if (n == 0) {
+        for (int i = 0; i < MENU_SOUND_COUNT; i++) synth_one(i);
+        synth_mode = 1;
+        rt_log("menu_sound: synthesized %d procedural UI sounds (no RomFS .bwav)", MENU_SOUND_COUNT);
+    } else {
+        rt_log("menu_sound: %d of %d interface sounds from the RomFS", n, MENU_SOUND_COUNT);
+    }
     for (int i = 0; i < VOICES; i++) atomic_store(&voices[i].pos, -1);
-    rt_log("menu_sound: %d of %d interface sounds from the RomFS", n, MENU_SOUND_COUNT);
     atomic_store_explicit(&loaded, 2, memory_order_release);
 }
 
@@ -145,6 +182,18 @@ void menu_sound_play(MenuSound id) {
     atomic_store(&last_start_ns, now);
     if (atomic_load_explicit(&loaded, memory_order_acquire) != 2) load_all();
     if (atomic_load_explicit(&loaded, memory_order_acquire) != 2 || !sounds[id].pcm) return;
+    if (synth_mode) {
+        if (!ui_stream && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, 48000};
+            ui_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+            if (ui_stream) SDL_ResumeAudioStreamDevice(ui_stream);
+        }
+        if (ui_stream) {
+            SDL_SetAudioStreamGain(ui_stream, volume());
+            SDL_PutAudioStreamData(ui_stream, sounds[id].pcm, (int)(sounds[id].frames * 2 * sizeof(float)));
+        }
+        return;
+    }
     int pick = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < VOICES; i++) {

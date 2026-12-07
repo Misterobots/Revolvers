@@ -35,6 +35,13 @@ static struct {
     VmaAllocation anchor[64]; // per memory type: the half block that keeps the newest spare block from being deleted
 } H;
 
+static int is_device_local_type(const VkCtx *c, uint32_t type) {
+    if (!c || type >= c->mem_props.memoryTypeCount) return 0;
+    uint32_t hi = c->mem_props.memoryTypes[type].heapIndex;
+    return hi < c->mem_props.memoryHeapCount &&
+           (c->mem_props.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+}
+
 static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory m, VkDeviceSize size, void *user) {
     (void)a, (void)m, (void)size, (void)user;
     if (!H.on || type >= 64) return;
@@ -42,6 +49,8 @@ static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory 
         plat_inc64(&H.made);
         return;
     }
+    const VkCtx *c = vk_ctx();
+    if (c && !is_device_local_type(c, type)) return;
     if (size >= 32ull << 20) plat_inc64(&H.other);
     plat_or64(&H.types, (int64_t)(1ull << type));
     plat_event_set(&H.ev);
@@ -62,7 +71,7 @@ static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(c->vma, b);
     const VmaBudget *h = &b[c->mem_props.memoryTypes[type].heapIndex];
-    return h->budget && h->usage + 2 * block <= h->budget / 100 * 85;
+    return h->budget && h->usage + 2 * block <= h->budget / 4 * 3;
 }
 
 static void drop_anchor(const VkCtx *c, uint32_t type) {
@@ -71,12 +80,20 @@ static void drop_anchor(const VkCtx *c, uint32_t type) {
 }
 
 static void top_up(const VkCtx *c, uint32_t type) {
+    if (!is_device_local_type(c, type)) {
+        drop_anchor(c, type);
+        return;
+    }
     VkDeviceSize block = block_size(c, type);
     if (!room(c, type, block)) {
         drop_anchor(c, type);
         return;
     }
-    VkMemoryRequirements req = {.size = block / 2, .alignment = 256, .memoryTypeBits = 1u << type};
+    // Probe and anchor with block / 4 (64 MiB in a 256 MiB block) rather than block / 2: a block / 2 anchor left
+    // exactly block / 2 free, so a single small allocation in the spare block dropped contiguous free space below
+    // block / 2 and ratcheted a new 256 MiB block every 500 ms. With block / 4, the new block retains 3/4 of a block
+    // (192 MiB) free, so subsequent probes land inside it until >128 MiB of real allocations have filled it.
+    VkMemoryRequirements req = {.size = block / 4, .alignment = 256, .memoryTypeBits = 1u << type};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_UNKNOWN};
     VmaAllocation a;
     int64_t before = H.made;
@@ -105,7 +122,10 @@ static void headroom_main(void *arg) {
         plat_mutex_lock(&H.lock);
         const VkCtx *c = H.stop ? NULL : vk_ctx();
         for (uint32_t t = 0; c && t < c->mem_props.memoryTypeCount && t < 64; t++)
-            if (watch >> t & 1) top_up(c, t);
+            if (watch >> t & 1) {
+                if (!is_device_local_type(c, t)) watch &= ~(1ull << t);
+                else top_up(c, t);
+            }
         int stop = H.stop;
         if (stop && (c = vk_ctx()))
             for (uint32_t t = 0; t < 64; t++) drop_anchor(c, t);

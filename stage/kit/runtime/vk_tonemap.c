@@ -23,8 +23,9 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline pipe;
     VkSampler sampler;
-    struct { VkImage img; VkFormat f; VkImageView view; } views[16];
+    struct { VkImage img; VkFormat f; VkImageView view; uint64_t use; } views[32];
     int nviews;
+    uint64_t view_use;
     VkImage out;                   // the pass's own output (RGBA16F, the target's size); the caller blits it in
     VmaAllocation out_alloc;
     VkImageView out_view;
@@ -104,14 +105,33 @@ static int tm_init(void) {
 // Views of the scratch images the pass samples, kept for the process (the scratch images live as long).
 static VkImageView tm_view(VkImage img, VkFormat f) {
     for (int i = 0; i < TM.nviews; i++)
-        if (TM.views[i].img == img && TM.views[i].f == f) return TM.views[i].view;
-    if (TM.nviews == 16) return VK_NULL_HANDLE;
+        if (TM.views[i].img == img && TM.views[i].f == f) {
+            TM.views[i].use = ++TM.view_use;
+            return TM.views[i].view;
+        }
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                 .format = f, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     VkImageView v;
     if (vkCreateImageView(vk_ctx()->device, &vi, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
-    TM.views[TM.nviews].img = img, TM.views[TM.nviews].f = f, TM.views[TM.nviews].view = v, TM.nviews++;
+    int slot = TM.nviews;
+    if (slot == 32) {
+        slot = 0;
+        for (int i = 1; i < 32; i++)
+            if (TM.views[i].use < TM.views[slot].use) slot = i;
+        vk_defer_view(TM.views[slot].view);
+    } else {
+        TM.nviews++;
+    }
+    TM.views[slot].img = img, TM.views[slot].f = f, TM.views[slot].view = v, TM.views[slot].use = ++TM.view_use;
     return v;
+}
+
+void vk_tonemap_image_gone(VkImage img) {
+    for (int i = 0; i < TM.nviews; i++)
+        if (TM.views[i].img == img) {
+            vk_defer_view(TM.views[i].view);
+            TM.views[i--] = TM.views[--TM.nviews];
+        }
 }
 
 // Records the pass from src (sampled) into the pass's own RGBA16F image of dw x dh and returns it (the caller blits it

@@ -15,6 +15,8 @@
     "env": {
       "NX2NAVI_RETYPE": "1",
       "NX2NAVI_RETYPE_CS": "1",
+      "NX2NAVI_XLATE_LOWER_STAGES": "vs,cs,ps",
+      "NX2NAVI_XLATE_ID": "nxx-raw10-ps74fix",
       "NX2NAVI_XLATE_NXX": "vs,cs,ps",
       "NX2NAVI_XLATE_NXX_RAW": "1"
     }
@@ -26,6 +28,8 @@
     "env": {
       "NX2NAVI_RETYPE": "1",
       "NX2NAVI_RETYPE_CS": "1",
+      "NX2NAVI_XLATE_LOWER_STAGES": "vs,cs,ps",
+      "NX2NAVI_XLATE_ID": "nxx-raw10-ps74fix",
       "NX2NAVI_XLATE_NXX": "vs,cs,ps",
       "NX2NAVI_XLATE_NXX_RAW": "1"
     },
@@ -39,7 +43,11 @@
       "new": {
         "display.fullscreen": "1",
         "display.upscaler": "fsr",
-        "frame rate.fps_limit": "30",
+        "display.sharpness": "75",
+        "display.vk_present": "mailbox",
+        "display.aniso": "game",
+        "frame rate.fps_limit": "60",
+        "audio.volume": "100",
         "language.lang": "en-US"
       }
     }
@@ -47,49 +55,199 @@
   "settings": [
     {
       "id": "fullscreen",
-      "label": "Fullscreen",
+      "label": "Display Mode",
       "group": "Display",
       "choices": [
-        { "label": "On", "set": { "display.fullscreen": "1" } },
-        { "label": "Off", "set": { "display.fullscreen": "0" } }
+        { "label": "Borderless Fullscreen", "set": { "display.fullscreen": "1" } },
+        { "label": "Windowed", "set": { "display.fullscreen": "0" } }
+      ]
+    },
+    {
+      "id": "window_size",
+      "label": "Window Resolution",
+      "group": "Display",
+      "choices": [
+        { "label": "1280 x 720 (720p)", "set": { "display.window_size": "1280x720" } },
+        { "label": "1920 x 1080 (1080p)", "set": { "display.window_size": "1920x1080" } },
+        { "label": "2560 x 1440 (1440p)", "set": { "display.window_size": "2560x1440" } },
+        { "label": "3440 x 1440 (21:9)", "set": { "display.window_size": "3440x1440" } },
+        { "label": "3840 x 2160 (4K)", "set": { "display.window_size": "3840x2160" } }
+      ]
+    },
+    {
+      "id": "vk_present",
+      "label": "Presentation / VSync",
+      "group": "Display",
+      "choices": [
+        { "label": "Triple-Buffered (Mailbox)", "set": { "display.vk_present": "mailbox" } },
+        { "label": "VSync (FIFO)", "set": { "display.vk_present": "fifo" } },
+        { "label": "Uncapped (Immediate)", "set": { "display.vk_present": "immediate" } }
+      ]
+    },
+    {
+      "id": "fps",
+      "label": "Frame Rate Limit",
+      "group": "Display",
+      "choices": [
+        { "label": "30 FPS", "set": { "frame rate.fps_limit": "30" } },
+        { "label": "40 FPS", "set": { "frame rate.fps_limit": "40" } },
+        { "label": "60 FPS", "set": { "frame rate.fps_limit": "60" } },
+        { "label": "90 FPS", "set": { "frame rate.fps_limit": "90" } },
+        { "label": "120 FPS", "set": { "frame rate.fps_limit": "120" } },
+        { "label": "144 FPS", "set": { "frame rate.fps_limit": "144" } },
+        { "label": "Monitor Refresh Rate", "set": { "frame rate.fps_limit": "display" } },
+        { "label": "Unlimited", "set": { "frame rate.fps_limit": "unlimited" } }
+      ]
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect Ratio",
+      "group": "Display",
+      "choices": [
+        { "label": "Fit (Letterbox)", "set": { "display.aspect": "fit" } },
+        { "label": "Stretch to Fill", "set": { "display.aspect": "stretch" } }
+      ]
+    },
+    {
+      "id": "ue_res",
+      "label": "Internal Render Resolution",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game Default", "set": { "display.ue_res": "game" } },
+        { "label": "720p (1280x720)", "set": { "display.ue_res": "720p" } },
+        { "label": "1080p (1920x1080)", "set": { "display.ue_res": "1080p" } },
+        { "label": "1440p (2560x1440)", "set": { "display.ue_res": "1440p" } },
+        { "label": "4K (3840x2160)", "set": { "display.ue_res": "2160p" } },
+        { "label": "Native Monitor", "set": { "display.ue_res": "window" } }
+      ]
+    },
+    {
+      "id": "ue_scale",
+      "label": "3D Resolution Scale",
+      "group": "Graphics",
+      "slider": { "key": "display.ue_scale", "min": 50, "max": 200, "step": 5, "format": "{value}%" }
+    },
+    {
+      "id": "ue_quality",
+      "label": "Graphics Quality Preset",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game Default", "set": { "display.ue_quality": "game" } },
+        { "label": "Low", "set": { "display.ue_quality": "low" } },
+        { "label": "Medium", "set": { "display.ue_quality": "medium" } },
+        { "label": "High", "set": { "display.ue_quality": "high" } },
+        { "label": "Epic", "set": { "display.ue_quality": "epic" } },
+        { "label": "Cinematic", "set": { "display.ue_quality": "cinematic" } }
       ]
     },
     {
       "id": "upscaler",
       "label": "Upscaler",
-      "group": "Display",
+      "group": "Graphics",
       "choices": [
-        { "label": "FSR", "set": { "display.upscaler": "fsr" } },
-        { "label": "Off", "set": { "display.upscaler": "off" } }
+        { "label": "AMD FSR 1", "set": { "display.upscaler": "fsr" } },
+        { "label": "Bilinear", "set": { "display.upscaler": "bilinear" } }
       ]
     },
     {
       "id": "sharpness",
-      "label": "Sharpness",
-      "group": "Display",
+      "label": "FSR Sharpness",
+      "group": "Graphics",
       "slider": { "key": "display.sharpness", "min": 0, "max": 100, "step": 5, "format": "{value}%" }
     },
     {
+      "id": "aniso",
+      "label": "Anisotropic Filtering",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game Default", "set": { "display.aniso": "game" } },
+        { "label": "2x", "set": { "display.aniso": "2" } },
+        { "label": "4x", "set": { "display.aniso": "4" } },
+        { "label": "8x", "set": { "display.aniso": "8" } },
+        { "label": "16x", "set": { "display.aniso": "16" } }
+      ]
+    },
+    {
+      "id": "ue_motion_blur",
+      "label": "Motion Blur",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game Default", "set": { "display.ue_motion_blur": "game" } },
+        { "label": "Off", "set": { "display.ue_motion_blur": "0" } },
+        { "label": "On", "set": { "display.ue_motion_blur": "1" } }
+      ]
+    },
+    {
       "id": "hdr",
-      "label": "HDR",
-      "group": "Display",
+      "label": "HDR Output",
+      "group": "Graphics",
       "choices": [
         { "label": "Off", "set": { "display.hdr": "0" } },
-        { "label": "On", "set": { "display.hdr": "1" } }
+        { "label": "Enhanced HDR10", "set": { "display.hdr": "1" } },
+        { "label": "Native HDR10", "set": { "display.hdr": "native" } }
       ]
     },
     {
-      "id": "fps",
-      "label": "Frame rate limit",
-      "group": "Frame rate",
+      "id": "color_preset",
+      "label": "Color Profile",
+      "group": "Graphics",
       "choices": [
-        { "label": "30 fps", "set": { "frame rate.fps_limit": "30" } },
-        { "label": "60 fps", "set": { "frame rate.fps_limit": "60" } }
+        { "label": "Game Default", "set": { "display.color_preset": "default" } },
+        { "label": "Vivid (OLED)", "set": { "display.color_preset": "vivid" } },
+        { "label": "Clarity", "set": { "display.color_preset": "clarity" } }
       ]
     },
     {
-      "id": "splitscreen",
-      "label": "Split-screen sides",
+      "id": "volume",
+      "label": "Master Volume",
+      "group": "Audio",
+      "slider": { "key": "audio.volume", "min": 0, "max": 100, "step": 5, "format": "{value}%" }
+    },
+    {
+      "id": "mute_unfocused",
+      "label": "Mute When Unfocused",
+      "group": "Audio",
+      "choices": [
+        { "label": "Off", "set": { "audio.mute_unfocused": "0" } },
+        { "label": "On", "set": { "audio.mute_unfocused": "1" } }
+      ]
+    },
+    {
+      "id": "audio_channels",
+      "label": "Speaker Configuration",
+      "group": "Audio",
+      "choices": [
+        { "label": "Auto", "set": { "audio.audio_channels": "auto" } },
+        { "label": "Stereo", "set": { "audio.audio_channels": "stereo" } },
+        { "label": "5.1 Surround", "set": { "audio.audio_channels": "5.1" } }
+      ]
+    },
+    {
+      "id": "player1",
+      "label": "Player 1 Input",
+      "group": "Controls",
+      "choices": [
+        { "label": "Auto", "set": { "input.player1": "auto" } },
+        { "label": "Gamepad 1", "set": { "input.player1": "gamepad1" } },
+        { "label": "Gamepad 2", "set": { "input.player1": "gamepad2" } },
+        { "label": "Keyboard", "set": { "input.player1": "keyboard" } }
+      ]
+    },
+    {
+      "id": "player2",
+      "label": "Player 2 Input",
+      "group": "Controls",
+      "choices": [
+        { "label": "Auto", "set": { "input.player2": "auto" } },
+        { "label": "Gamepad 1", "set": { "input.player2": "gamepad1" } },
+        { "label": "Gamepad 2", "set": { "input.player2": "gamepad2" } },
+        { "label": "Keyboard", "set": { "input.player2": "keyboard" } },
+        { "label": "Off", "set": { "input.player2": "off" } }
+      ]
+    },
+    {
+      "id": "swap_splitscreen",
+      "label": "Split-Screen Sides",
       "group": "Controls",
       "choices": [
         { "label": "Maki Left / Omura Right", "set": { "input.swap_splitscreen": "0" } },
@@ -97,12 +255,82 @@
       ]
     },
     {
+      "id": "pad_layout",
+      "label": "Controller Button Layout",
+      "group": "Controls",
+      "choices": [
+        { "label": "Auto", "set": { "input.pad_layout": "auto" } },
+        { "label": "Nintendo", "set": { "input.pad_layout": "nintendo" } },
+        { "label": "Xbox / PlayStation", "set": { "input.pad_layout": "xbox" } }
+      ]
+    },
+    {
+      "id": "rumble_strength",
+      "label": "Vibration Strength",
+      "group": "Controls",
+      "slider": { "key": "input.rumble_strength", "min": 0, "max": 300, "step": 10, "format": "{value}%" }
+    },
+    {
+      "id": "motion",
+      "label": "Motion / Gyro Controls",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "input.motion": "1" } },
+        { "label": "Off", "set": { "input.motion": "0" } }
+      ]
+    },
+    {
+      "id": "lang",
+      "label": "Game Language",
+      "group": "System",
+      "choices": [
+        { "label": "English (US)", "set": { "language.lang": "en-US" } },
+        { "label": "English (UK)", "set": { "language.lang": "en-GB" } },
+        { "label": "Japanese", "set": { "language.lang": "ja" } },
+        { "label": "French", "set": { "language.lang": "fr" } },
+        { "label": "German", "set": { "language.lang": "de" } },
+        { "label": "Spanish", "set": { "language.lang": "es" } },
+        { "label": "Italian", "set": { "language.lang": "it" } },
+        { "label": "Portuguese (BR)", "set": { "language.lang": "pt-BR" } },
+        { "label": "Korean", "set": { "language.lang": "ko" } },
+        { "label": "Chinese (Simplified)", "set": { "language.lang": "zh-Hans" } }
+      ]
+    },
+    {
+      "id": "operation_mode",
+      "label": "Console Mode",
+      "group": "System",
+      "choices": [
+        { "label": "Docked", "set": { "language.operation_mode": "docked" } },
+        { "label": "Handheld", "set": { "language.operation_mode": "handheld" } }
+      ]
+    },
+    {
+      "id": "discord_rpc",
+      "label": "Discord Rich Presence",
+      "group": "System",
+      "choices": [
+        { "label": "Off", "set": { "discord.discord_rpc": "0" } },
+        { "label": "On", "set": { "discord.discord_rpc": "1" } }
+      ]
+    },
+    {
       "id": "overlay",
-      "label": "Performance overlay",
+      "label": "Performance Overlay",
       "group": "Advanced",
       "choices": [
+        { "label": "Off", "set": { "display.perf_overlay": "off" } },
         { "label": "FPS", "set": { "display.perf_overlay": "fps" } },
-        { "label": "Off", "set": { "display.perf_overlay": "off" } }
+        { "label": "Full Telemetry", "set": { "display.perf_overlay": "full" } }
+      ]
+    },
+    {
+      "id": "benchmark",
+      "label": "Benchmark Mode (30s)",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "diagnostics.benchmark": "0" } },
+        { "label": "Run on Next Launch", "set": { "diagnostics.benchmark": "1" } }
       ]
     }
   ],

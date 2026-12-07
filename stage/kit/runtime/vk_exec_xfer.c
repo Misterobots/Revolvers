@@ -120,8 +120,8 @@ static void counter_cb(void *arg) {
 // visible ground and trees. It also rotates through tens of thousands of record addresses, so an entry whose value is
 // in memory (written >= seq: a condition reads memory anyway) gives its slot to a new address; a table that only grew
 // filled up after a minute and conditions on the newer records read the CPU's 1 again.
-#define PENDING (1u << 16)
-#define PENDING_PROBE 32
+#define PENDING (1u << 17)
+#define PENDING_PROBE 64
 // seq: the newest report to addr; written: the newest whose value the completion thread has put in guest memory. A
 // report counts as pending until then, not until its fence passes: the callback runs after the fence, and in between
 // the record still held what the CPU wrote (Ocarina re-arms its condition records with 1 for the next frame), so a
@@ -163,7 +163,7 @@ static void pending_written(uint64_t addr, uint64_t seq) {
 // Lookups run on the replay thread and the completion thread; only the replay thread inserts.
 static Pending *pending_slot(uint64_t addr, int insert) {
     if (!addr) return NULL;
-    uint32_t i = (uint32_t)((addr * 0x9E3779B97F4A7C15ull) >> 48) & (PENDING - 1);
+    uint32_t i = (uint32_t)((addr * 0x9E3779B97F4A7C15ull) >> 47) & (PENDING - 1);
     Pending *free_ = NULL, *victim = NULL;
     for (unsigned n = 0; n < PENDING_PROBE; n++, i = (i + 1) & (PENDING - 1)) {
         Pending *e = &pending[i];
@@ -195,7 +195,7 @@ static Pending *pending_slot(uint64_t addr, int insert) {
 // report into guest memory. Slots come from one ring; the completion thread reads and host-resets them
 // (hostQueryReset, Vulkan 1.2), so the replay records no reset commands. A full ring (no slot read back yet) leaves the
 // draw uncounted and the segment's count at least 1, as does a query still unavailable after its fence. Without hostQueryReset the counts stay 0.
-#define OQ_N 4096
+#define OQ_N 32768
 #define LOG_ONCE(...) do { static volatile char once_; if (!__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) rt_log(__VA_ARGS__); } while (0)
 static VkQueryPool oq_pool;
 static int oq_state;                     // 0 not set up, 1 counting available, -1 unavailable

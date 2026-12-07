@@ -71,6 +71,12 @@ void gfx_window_request_restart(void);    // the same, then nx2navi.exe starts a
 int gfx_window_monitor_size(int *w, int *h);   // pixels of the monitor the window is on; 0 when unknown
 double gfx_window_refresh_hz(void);            // its refresh rate (NX2NAVI_FPS_LIMIT=display); 0 when unknown
 unsigned gfx_window_dpi(void);                 // the window's DPI (96 at 100% display scale); any thread
+int gfx_window_focused(void);                  // 1 when the game window is in the foreground; any thread
+int gfx_monitor_count(void);                   // number of active monitors
+int gfx_monitor_name(int index, char *buf, size_t cap);   // friendly monitor label; 0 if out of range
+int audio_device_count(void);                  // number of SDL3 playback devices
+int audio_device_name(int index, char *buf, size_t cap);  // device name; 0 if out of range
+void audio_apply_device(void);                 // rebind active audio streams to NX2NAVI_AUDIO_DEVICE live
 // The present mode the swapchain got, as a NX2NAVI_VK_PRESENT value ("fifo" when mailbox is missing); "" before the first
 // swapchain. Any thread.
 const char *gfx_window_present_mode(void);

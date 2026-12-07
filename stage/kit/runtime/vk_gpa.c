@@ -41,12 +41,14 @@
 #define L1_N 65536u
 #define L2_WORD (L1_WORD + L1_N)
 #define L2_N 4096u                     // pages per block: 16 MiB
-#define BLOCKS 1024u                   // L2 blocks: 16 GiB of mapped GPU address space; block 0 stays zero
+#define BLOCKS 4096u                   // L2 blocks: 64 GiB of mapped GPU address space; block 0 stays zero; empty blocks recycle
 #define REC_WORD (L2_WORD + BLOCKS * L2_N)
 #define RECS 65536u                    // record 0 means none
 #define REC_WORDS 4u                   // words per record
 #define WORDS (REC_WORD + RECS * REC_WORDS)
 #define PAGE_SHIFT 12
+
+typedef struct { uint32_t blk; uint64_t fence; } RetBlock;
 
 static struct {
     int state;                         // 0 untried, 1 on, -1 off
@@ -57,6 +59,10 @@ static struct {
     uint32_t nblocks;                  // L2 blocks handed out (block 0 is the zero block)
     uint32_t nrec;                     // records handed out, free ones aside
     uint32_t *free_recs, nfree;        // records whose fence completed
+    uint16_t *blk_pages;               // mapped page count per L2 block
+    uint32_t *free_blks, nfree_blks;   // empty L2 blocks whose fence completed
+    RetBlock *ret_blks;                // empty L2 blocks waiting for GPU fence
+    uint32_t nret_blks;
     uint64_t mapped_pages, maps, unmaps, refused;
 } G;
 static PlatMutex gpa_lock = PLAT_MUTEX_INIT;
@@ -87,7 +93,10 @@ static int create(void) {
     if (!vk_gpa_wanted()) return 0;
     G.cpu = calloc(WORDS, 4);
     G.free_recs = malloc(RECS * sizeof *G.free_recs);
-    if (!G.cpu || !G.free_recs) return 0;
+    G.blk_pages = calloc(BLOCKS, sizeof *G.blk_pages);
+    G.free_blks = malloc(BLOCKS * sizeof *G.free_blks);
+    G.ret_blks = malloc(BLOCKS * sizeof *G.ret_blks);
+    if (!G.cpu || !G.free_recs || !G.blk_pages || !G.free_blks || !G.ret_blks) return 0;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)WORDS * 4,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo ai = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
@@ -133,17 +142,56 @@ VkDescriptorBufferInfo vk_gpa_info(void) {
     return (VkDescriptorBufferInfo){G.buf, 0, VK_WHOLE_SIZE};
 }
 
+static void reap_blocks(void) {   // gpa_lock held
+    if (!G.nret_blks) return;
+    uint64_t done = vk_sync_fence_done();
+    for (uint32_t i = 0; i < G.nret_blks;) {
+        if (G.ret_blks[i].fence <= done) {
+            G.free_blks[G.nfree_blks++] = G.ret_blks[i].blk;
+            G.ret_blks[i] = G.ret_blks[--G.nret_blks];
+        } else {
+            i++;
+        }
+    }
+}
+
 // The L2 entry word of a page; 0 when its block does not exist and alloc is 0 or no block is left.
 static uint32_t page_word(uint64_t page, int alloc) {
     uint64_t l1 = page >> 12;   // 4096 pages of 4 KiB per 16 MiB
     if (l1 >= L1_N) return 0;
     uint32_t blk = G.cpu[L1_WORD + l1];
     if (!blk) {
-        if (!alloc || G.nblocks == BLOCKS) return 0;
-        blk = G.nblocks++;
+        if (!alloc) return 0;
+        reap_blocks();
+        if (G.nfree_blks) blk = G.free_blks[--G.nfree_blks];
+        else if (G.nblocks < BLOCKS) blk = G.nblocks++;
+        else return 0;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         put(L1_WORD + (uint32_t)l1, blk);
     }
     return L2_WORD + blk * L2_N + (uint32_t)(page & (L2_N - 1));
+}
+
+// Updates page's L2 word and maintains L2 block page reference counts (retiring empty L2 blocks once fenced).
+static int page_set(uint64_t page, uint32_t val) {   // gpa_lock held
+    uint64_t l1 = page >> 12;
+    if (l1 >= L1_N) return 0;
+    uint32_t w = page_word(page, val != 0);
+    if (!w) return val == 0;
+    uint32_t blk = G.cpu[L1_WORD + l1], old = G.cpu[w];
+    if (old == val) return 1;
+    put(w, val);
+    if (!old && val) {
+        G.blk_pages[blk]++;
+        G.mapped_pages++;
+    } else if (old && !val) {
+        G.mapped_pages--;
+        if (G.blk_pages[blk] && !--G.blk_pages[blk]) {
+            put(L1_WORD + (uint32_t)l1, 0);
+            G.ret_blks[G.nret_blks++] = (RetBlock){blk, vk_sync_issued() + 1};
+        }
+    }
+    return 1;
 }
 
 static uint32_t rec_alloc(uint64_t delta, uint64_t twin) {
@@ -185,17 +233,13 @@ uint32_t vk_gpa_map(uint64_t lo, uint64_t hi, VkBuffer buf, uint64_t buf_lo) {
         if (G.refused == 1) rt_log("vk_gpa: out of records: a buffer at %#llx is not in the table", (unsigned long long)lo);
         return 0;
     }
-    uint64_t n = 0;
     for (uint64_t p = p0; p < p1; p++) {
-        uint32_t w = page_word(p, 1);
-        if (!w) {
+        if (!page_set(p, r)) {
             if (!G.refused++) rt_log("vk_gpa: out of L2 blocks at %#llx", (unsigned long long)(p << PAGE_SHIFT));
             break;
         }
-        put(w, r);
-        n++;
     }
-    G.mapped_pages += n, G.maps++;
+    G.maps++;
     plat_mutex_unlock(&gpa_lock);
     return r;
 }
@@ -206,7 +250,7 @@ void vk_gpa_unmap(uint64_t lo, uint64_t hi, uint32_t rec, uint32_t (*cover)(uint
     plat_mutex_lock(&gpa_lock);
     for (uint64_t p = p0; p < p1; p++) {
         uint32_t w = page_word(p, 0);
-        if (w && G.cpu[w] == rec) put(w, 0), G.mapped_pages--;
+        if (w && G.cpu[w] == rec) page_set(p, 0);
     }
     G.unmaps++;
     plat_mutex_unlock(&gpa_lock);
@@ -216,11 +260,12 @@ void vk_gpa_unmap(uint64_t lo, uint64_t hi, uint32_t rec, uint32_t (*cover)(uint
             plat_mutex_lock(&gpa_lock);
             uint32_t w = page_word(p, 0), now = w ? G.cpu[w] : 0;
             plat_mutex_unlock(&gpa_lock);
-            if (!w || now) continue;
+            if (now) continue;
             uint32_t other = cover(p << PAGE_SHIFT);
             if (!other || other == rec) continue;
             plat_mutex_lock(&gpa_lock);
-            if (!G.cpu[w]) put(w, other), G.mapped_pages++;
+            uint32_t w2 = page_word(p, 0);
+            if (!w2 || !G.cpu[w2]) page_set(p, other);
             plat_mutex_unlock(&gpa_lock);
         }
     }
@@ -233,7 +278,7 @@ void vk_gpa_clear(uint64_t lo, uint64_t hi) {
     plat_mutex_lock(&gpa_lock);
     for (uint64_t p = p0; p < p1; p++) {
         uint32_t w = page_word(p, 0);
-        if (w && G.cpu[w]) put(w, 0), G.mapped_pages--;
+        if (w && G.cpu[w]) page_set(p, 0);
     }
     plat_mutex_unlock(&gpa_lock);
 }
@@ -250,11 +295,8 @@ uint32_t vk_gpa_remap(uint64_t lo, uint64_t hi, uint32_t old_rec, VkBuffer buf, 
     uint32_t r = dev ? rec_alloc(dev - buf_lo, twin) : 0;
     if (!r) { plat_mutex_unlock(&gpa_lock); return old_rec; }
     for (uint64_t p = p0; p < p1; p++) {
-        uint32_t w = page_word(p, 1);
-        if (w && (!G.cpu[w] || G.cpu[w] == old_rec)) {
-            if (!G.cpu[w]) G.mapped_pages++;
-            put(w, r);
-        }
+        uint32_t w = page_word(p, 0);
+        if (!w || !G.cpu[w] || G.cpu[w] == old_rec) page_set(p, r);
     }
     plat_mutex_unlock(&gpa_lock);
     if (old_rec) vk_completion_add(vk_sync_issued() + 1, rec_free_cb, (void *)(uintptr_t)old_rec);
@@ -263,9 +305,15 @@ uint32_t vk_gpa_remap(uint64_t lo, uint64_t hi, uint32_t old_rec, VkBuffer buf, 
 
 void vk_gpa_report(void) {
     if (G.state <= 0) return;
-    rt_log("vk_gpa: %llu pages (%.0f MiB) mapped, %u of %u blocks, %u records in use, %llu maps, %llu unmaps, %llu refused",
-           (unsigned long long)G.mapped_pages, G.mapped_pages * 4096.0 / 1048576.0, G.nblocks, BLOCKS, G.nrec - 1 - G.nfree,
-           (unsigned long long)G.maps, (unsigned long long)G.unmaps, (unsigned long long)G.refused);
+    plat_mutex_lock(&gpa_lock);
+    reap_blocks();
+    uint32_t live_blks = G.nblocks - 1 - G.nfree_blks - G.nret_blks;
+    uint32_t live_recs = G.nrec - 1 - G.nfree;
+    uint64_t mp = G.mapped_pages, maps = G.maps, unmaps = G.unmaps, ref = G.refused;
+    plat_mutex_unlock(&gpa_lock);
+    rt_log("vk_gpa: %llu pages (%.0f MiB) mapped, %u of %u blocks in use, %u records in use, %llu maps, %llu unmaps, %llu refused",
+           (unsigned long long)mp, mp * 4096.0 / 1048576.0, live_blks, BLOCKS - 1, live_recs,
+           (unsigned long long)maps, (unsigned long long)unmaps, (unsigned long long)ref);
 }
 
 void vk_gpa_shutdown(void) {
@@ -274,7 +322,7 @@ void vk_gpa_shutdown(void) {
     vmaDestroyBuffer(c->vma, G.buf, G.alloc);
     vmaDestroyBuffer(c->vma, G.dummy, G.dummy_alloc);
     vmaDestroyBuffer(c->vma, G.scratch, G.scratch_alloc);
-    free(G.cpu), free(G.free_recs);
+    free(G.cpu), free(G.free_recs), free(G.blk_pages), free(G.free_blks), free(G.ret_blks);
     memset(&G, 0, sizeof G);
     G.state = -1;
 }

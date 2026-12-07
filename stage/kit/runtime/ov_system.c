@@ -102,7 +102,10 @@ const char *ov_language(void) {
         if (!strcmp(code, "zh-TW")) return "zh-Hant";
         for (size_t i = 0; i < sizeof codes / sizeof *codes; i++)
             if (!strcmp(code, codes[i])) return codes[i];
-        rt_fatal("NX2NAVI_LANG '%s' is not a Switch language code", code);
+        static volatile int32_t bad_lang_logged;
+        if (!plat_xchg32(&bad_lang_logged, 1))
+            rt_log("oe: NX2NAVI_LANG '%s' normalized to '%s'", code, switch_language(code));
+        return switch_language(code);
     }
     const char *tag = cfg_get("NX2NAVI_LOCALE");
     char sys[85] = "en-US";
@@ -1268,11 +1271,12 @@ static void ov_vi_latest_frame(Cpu *c) {
     uint64_t v = vi_latest;
     if (out) *out = v;
     plat_mutex_unlock(&vi_hist_lock);
-    static volatile int32_t calls;
-    int m = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    static uint64_t calls;
+    uint64_t m = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
     if (m <= 40) {
         char at[160];
-        rt_log("vi: GetLatestFrameNumber #%d -> %llu from %s", m, (unsigned long long)v, ldr_describe(c->x[30], at, sizeof at));
+        rt_log("vi: GetLatestFrameNumber #%llu -> %llu from %s", (unsigned long long)m, (unsigned long long)v,
+               ldr_describe(c->x[30], at, sizeof at));
     }
     ret_x(c, 0);
 }
@@ -1294,10 +1298,11 @@ static void ov_vi_frame_history(Cpu *c) {
     }
     uint64_t latest = vi_latest;
     plat_mutex_unlock(&vi_hist_lock);
-    static volatile int32_t calls;
-    int m = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
-    if (m <= 6 || (m % 600) == 0)
-        rt_log("vi: ListFrameHistory #%d (n %d): %d entries, latest frame %llu", m, n, k, (unsigned long long)latest);
+    static uint64_t calls;
+    uint64_t m = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if (m <= 6 || ((rt_trace & RT_TRACE_PRESENT) && (m % 600) == 0))
+        rt_log("vi: ListFrameHistory #%llu (n %d): %d entries, latest frame %llu", (unsigned long long)m, n, k,
+               (unsigned long long)latest);
     ret_x(c, (uint64_t)(int64_t)k);
 }
 HOST_OVERRIDE("_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE", ov_vi_latest_frame);

@@ -245,6 +245,7 @@ uint32_t kern_event_readable(uint32_t writable);
 void kern_event_signal(uint32_t writable);
 void kern_event_clear(uint32_t writable);                  // server-side clear (e.g. a drained message queue)
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear);   // guest thread only
+void kern_unbind_system_event(Cpu *c, uint64_t ev, int destroy);   // removes ev from g_se; destroy=1 calls DestroySystemEvent
 void kern_signal_system_event(uint64_t ev);                // any thread
 void kern_clear_system_event(uint64_t ev);                 // any thread; a bound, live event only
 int kern_svc(Cpu *c, uint32_t imm);                        // thread/sync SVCs; 1 if handled

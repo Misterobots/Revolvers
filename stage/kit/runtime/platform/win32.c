@@ -27,11 +27,55 @@ struct PlatThread {
     HANDLE h;
     PlatThreadFn fn;
     void *arg;
+    volatile LONG refs;
 };
+
+typedef struct {
+    HANDLE sleep_timer;
+    int sleep_timer_tried;
+    HANDLE pread_ev;
+    HANDLE pwrite_ev;
+} ThreadHandles;
+
+static INIT_ONCE th_fls_once = INIT_ONCE_STATIC_INIT;
+static DWORD th_fls = FLS_OUT_OF_INDEXES;
+static __thread ThreadHandles *th_cur;
+
+static VOID WINAPI th_fls_cleanup(PVOID p) {
+    ThreadHandles *th = p;
+    if (!th) return;
+    if (th->sleep_timer) CloseHandle(th->sleep_timer);
+    if (th->pread_ev) CloseHandle(th->pread_ev);
+    if (th->pwrite_ev) CloseHandle(th->pwrite_ev);
+    free(th);
+}
+
+static BOOL CALLBACK th_fls_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o, (void)p, (void)c;
+    th_fls = FlsAlloc(th_fls_cleanup);
+    return TRUE;
+}
+
+static ThreadHandles *th_handles(void) {
+    if (th_cur) return th_cur;
+    InitOnceExecuteOnce(&th_fls_once, th_fls_init, NULL, NULL);
+    ThreadHandles *th = calloc(1, sizeof *th);
+    if (!th) return NULL;
+    if (th_fls != FLS_OUT_OF_INDEXES) FlsSetValue(th_fls, th);
+    th_cur = th;
+    return th;
+}
+
+static void thread_unref(PlatThread *t) {
+    if (InterlockedDecrement(&t->refs) == 0) free(t);
+}
 
 static DWORD WINAPI thread_main(LPVOID p) {
     PlatThread *t = p;
-    t->fn(t->arg);
+    PlatThreadFn fn = t->fn;
+    void *arg = t->arg;
+    thread_unref(t);
+    fn(arg);
     return 0;
 }
 
@@ -44,6 +88,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     t->h = CreateThread(NULL, stack ? stack : PLAT_STACK_DEFAULT, thread_main, t,
                         CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->h) { free(t); return NULL; }
@@ -58,21 +103,21 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
 void plat_thread_join(PlatThread *t) {
     WaitForSingleObject(t->h, INFINITE);
     CloseHandle(t->h);
-    free(t);
+    thread_unref(t);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     uint64_t ms = (ns + 999999) / 1000000;
     if (WaitForSingleObject(t->h, ms >= INFINITE ? INFINITE - 1 : (DWORD)ms) != WAIT_OBJECT_0) return 0;
     CloseHandle(t->h);
-    free(t);
+    thread_unref(t);
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
 void plat_thread_detach(PlatThread *t) {
     CloseHandle(t->h);
     t->h = NULL;
+    thread_unref(t);
 }
 
 int plat_cpu_cores(uint64_t *all, uint64_t *first) {
@@ -362,18 +407,20 @@ uint64_t plat_now_ns(void) {
 // Without that timer kind, Sleep(1) granularity applies.
 #define PLAT_SPIN_NS 300000u
 
-static __thread HANDLE sleep_timer;
-static __thread int sleep_timer_tried;
-
 void plat_wait_ns(uint64_t ns) {
-    if (!sleep_timer_tried) {
-        sleep_timer_tried = 1;
-        sleep_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    ThreadHandles *th = th_handles();
+    HANDLE timer = NULL;
+    if (th) {
+        if (!th->sleep_timer_tried) {
+            th->sleep_timer_tried = 1;
+            th->sleep_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+        timer = th->sleep_timer;
     }
     LARGE_INTEGER due = {.QuadPart = -(LONGLONG)(ns / 100)};   // relative, 100 ns units
     if (!due.QuadPart) due.QuadPart = -1;
-    if (sleep_timer && SetWaitableTimerEx(sleep_timer, &due, 0, NULL, NULL, NULL, 0))
-        WaitForSingleObject(sleep_timer, INFINITE);
+    if (timer && SetWaitableTimerEx(timer, &due, 0, NULL, NULL, NULL, 0))
+        WaitForSingleObject(timer, INFINITE);
     else Sleep((DWORD)((ns + 999999) / 1000000));
 }
 
@@ -1021,9 +1068,10 @@ void plat_file_close(PlatFile *f) {
 }
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
-    static __thread HANDLE ev;
-    if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
-    OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = ev};
+    ThreadHandles *th = th_handles();
+    if (!th) return -1;
+    if (!th->pread_ev && !(th->pread_ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
+    OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = th->pread_ev};
     DWORD got = 0;
     if (ReadFile((HANDLE)f, buf, n, &got, &ov)) return got;
     DWORD e = GetLastError();
@@ -1280,9 +1328,10 @@ PlatFile *plat_fs_open(const char *path, int write, int *err) {
 PlatFile *plat_fs_create(const char *path, int *err) { return fs_open(path, GENERIC_WRITE, 0, CREATE_NEW, err); }
 
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
-    static __thread HANDLE ev;
-    if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
-    OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = ev};
+    ThreadHandles *th = th_handles();
+    if (!th) return -1;
+    if (!th->pwrite_ev && !(th->pwrite_ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
+    OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = th->pwrite_ev};
     DWORD put = 0;
     if (WriteFile((HANDLE)f, buf, n, &put, &ov)) return put;
     if (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult((HANDLE)f, &ov, &put, TRUE)) return put;

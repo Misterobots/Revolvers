@@ -129,6 +129,37 @@ typedef struct Pipe {
 
 static Layout *layouts[LAYOUT_BUCKETS];
 static Pipe *pipes[PIPE_BUCKETS];
+typedef struct { VkPipeline p; uint64_t frame, tl; } RetiredPipe;
+static RetiredPipe *retired_fast;
+static int nretired_fast, cap_retired_fast;
+
+extern GfxStats gfx_counters;
+
+// Caller holds P.lock. Retires a superseded GPL fast-linked pipeline once 3 presented frames and all submissions
+// issued up to then have completed on the GPU.
+static void retire_fast_locked(VkPipeline fp) {
+    if (!fp) return;
+    uint64_t now_f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    uint64_t done_tl = vk_sync_fence_done();
+    int k = 0;
+    for (int i = 0; i < nretired_fast; i++) {
+        RetiredPipe *r = &retired_fast[i];
+        if (!r->tl && now_f >= r->frame) {
+            uint64_t iss = vk_sync_issued();
+            r->tl = iss ? iss : 1;
+        }
+        if (r->tl && (done_tl >= r->tl || !vk_sync_issued())) vkDestroyPipeline(P.device, r->p, NULL);
+        else retired_fast[k++] = *r;
+    }
+    nretired_fast = k;
+    if (nretired_fast == cap_retired_fast) {
+        int c = cap_retired_fast ? cap_retired_fast * 2 : 64;
+        RetiredPipe *nr = realloc(retired_fast, (size_t)c * sizeof *nr);
+        if (!nr) return;   // leaked until shutdown rather than risked in flight
+        retired_fast = nr, cap_retired_fast = c;
+    }
+    retired_fast[nretired_fast++] = (RetiredPipe){fp, now_f + 3, 0};
+}
 
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -1025,15 +1056,18 @@ static uint32_t local_size_x(const uint32_t *w, uint64_t words) {
 // Pool arrays (the translator's bindless texture and sampler arrays of VK_POOL_TEX / VK_POOL_SAMP elements, found by
 // their types) move to set 2, at the binding of their view kind (vk.h VK_POOL_KINDS) or VK_POOL_KINDS for samplers;
 // the kinds used are noted in vk_pool_kinds_used so the replay fills them. NULL: nothing to move (or no memory).
-static uint32_t *spirv_pool_rebind(const uint32_t *w, uint64_t n) {
+static uint32_t *spirv_pool_rebind(const uint32_t *w, uint64_t *words_io) {
     enum { OP_TYPE_IMAGE = 25, OP_TYPE_SAMPLER = 26, OP_TYPE_ARRAY_ = 28 };
+    uint64_t n = *words_io;
     uint32_t bound = n >= 5 && w[3] < (1u << 22) ? w[3] : 0;
     if (!bound) return NULL;
     int32_t *kind = malloc(bound * sizeof *kind);   // per id: image kind, 100 sampler, -1 other (types, then variables)
     uint32_t *cval = calloc(bound, sizeof *cval);
-    if (!kind || !cval) return free(kind), free(cval), NULL;
+    uint32_t *cty = calloc(bound, sizeof *cty);
+    if (!kind || !cval || !cty) return free(kind), free(cval), free(cty), NULL;
     memset(kind, 0xff, bound * sizeof *kind);
-    int any = 0;
+    int any = 0, need_tex_const = 0;
+    uint32_t uint_ty = 0;
     for (uint64_t i = 5; i < n;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > n) break;
@@ -1042,12 +1076,18 @@ static uint32_t *spirv_pool_rebind(const uint32_t *w, uint64_t n) {
             if (dim <= 3 && !ms) kind[w[i + 1]] = (int32_t)((depth == 1 ? 8 : 0) + dim * 2 + (arrayed ? 1 : 0));
         } else if (op == OP_TYPE_SAMPLER && len >= 2 && w[i + 1] < bound) {
             kind[w[i + 1]] = 100;
-        } else if (op == SPV_OP_CONSTANT && len >= 4 && w[i + 2] < bound) {
+        } else if (op == SPV_OP_CONSTANT && len == 4 && w[i + 2] < bound) {
             cval[w[i + 2]] = w[i + 3];
+            cty[w[i + 2]] = w[i + 1];
         } else if (op == OP_TYPE_ARRAY_ && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && w[i + 3] < bound) {
             int32_t k = kind[w[i + 2]];
-            uint32_t want = k == 100 ? VK_POOL_SAMP : VK_POOL_TEX;
-            kind[w[i + 1]] = k >= 0 && cval[w[i + 3]] == want ? k + 1000 : -1;   // + 1000: a pool array
+            uint32_t cv = cval[w[i + 3]];
+            int match = k == 100 ? (cv == VK_POOL_SAMP) : (k >= 0 && (cv == XLATE_POOL_TEX || cv == VK_POOL_TEX));
+            kind[w[i + 1]] = match ? k + 1000 : -1;   // + 1000: a pool array
+            if (match && k != 100 && cv != VK_POOL_TEX && cty[w[i + 3]]) {
+                need_tex_const = 1;
+                uint_ty = cty[w[i + 3]];
+            }
         } else if (op == SPV_OP_TYPE_POINTER && len >= 4 && w[i + 1] < bound && w[i + 3] < bound) {
             kind[w[i + 1]] = kind[w[i + 3]] >= 1000 ? kind[w[i + 3]] : -1;
         } else if (op == SPV_OP_VARIABLE && len >= 4 && w[i + 1] < bound && w[i + 2] < bound) {
@@ -1057,23 +1097,41 @@ static uint32_t *spirv_pool_rebind(const uint32_t *w, uint64_t n) {
         i += len;
     }
     uint32_t *o = NULL;
-    if (any && (o = malloc(n * 4))) {
-        memcpy(o, w, n * 4);
+    uint64_t extra = need_tex_const ? 4 : 0;
+    if (any && (o = malloc((n + extra) * 4))) {
+        uint64_t k_out = 0;
+        for (uint64_t i = 0; i < 5; i++) o[k_out++] = w[i];
+        uint32_t new_cid = need_tex_const ? o[3]++ : 0;
+        int inserted = !need_tex_const;
         uint32_t used = 0;
         for (uint64_t i = 5; i < n;) {
-            uint32_t op = o[i] & 0xffff, len = o[i] >> 16;
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
             if (!len || i + len > n) break;
-            if (op == SPV_OP_DECORATE && len >= 4 && o[i + 1] < bound && kind[o[i + 1]] >= 2000) {
-                int32_t k = kind[o[i + 1]] - 2000;
-                if (o[i + 2] == SPV_DEC_DESCRIPTOR_SET) o[i + 3] = 2;
-                else if (o[i + 2] == SPV_DEC_BINDING) o[i + 3] = k == 100 ? VK_POOL_KINDS : (uint32_t)k;
+            if (!inserted && op == OP_TYPE_ARRAY_ && len >= 4 && w[i + 1] < bound &&
+                kind[w[i + 1]] >= 1000 && kind[w[i + 1]] != 1100) {
+                o[k_out++] = 4u << 16 | SPV_OP_CONSTANT;
+                o[k_out++] = uint_ty;
+                o[k_out++] = new_cid;
+                o[k_out++] = VK_POOL_TEX;
+                inserted = 1;
+            }
+            uint64_t pos = k_out;
+            for (uint32_t j = 0; j < len; j++) o[k_out++] = w[i + j];
+            if (need_tex_const && op == OP_TYPE_ARRAY_ && len >= 4 && w[i + 1] < bound &&
+                kind[w[i + 1]] >= 1000 && kind[w[i + 1]] != 1100) {
+                o[pos + 3] = new_cid;
+            } else if (op == SPV_OP_DECORATE && len >= 4 && o[pos + 1] < bound && kind[o[pos + 1]] >= 2000) {
+                int32_t k = kind[o[pos + 1]] - 2000;
+                if (o[pos + 2] == SPV_DEC_DESCRIPTOR_SET) o[pos + 3] = 2;
+                else if (o[pos + 2] == SPV_DEC_BINDING) o[pos + 3] = k == 100 ? VK_POOL_KINDS : (uint32_t)k;
                 if (k != 100) used |= 1u << k;
             }
             i += len;
         }
         __atomic_fetch_or(&vk_pool_kinds_used, used, __ATOMIC_RELAXED);
+        *words_io = k_out;
     }
-    free(kind), free(cval);
+    free(kind), free(cval), free(cty);
     return o;
 }
 
@@ -1081,7 +1139,7 @@ static VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     uint64_t fixed_n = 0;
     uint32_t *fixed = spirv_fixup(w, words, &fixed_n);
     if (fixed) w = fixed, words = fixed_n;
-    uint32_t *pooled = spirv_pool_rebind(w, words);
+    uint32_t *pooled = spirv_pool_rebind(w, &words);
     if (pooled) {
         free(fixed);
         w = fixed = pooled;
@@ -1446,7 +1504,7 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
 // Vertex outputs with independent layouts: each vertex shader declares the union of the inputs of every fragment
 // shader met with it (pipeline-keys.bin at the prewarm, then each pipeline built), so its module does not depend on the
 // fragment shader of one pipeline. Unwritten ones read (0, 0, 0, 1) as before. NX2NAVI_VS_OUTS=all declares all 32.
-#define VS_OUTS_CAP 8192
+#define VS_OUTS_CAP 65536
 static struct {
     PlatMutex lock;
     const GfxShader *vs[VS_OUTS_CAP];
@@ -2468,7 +2526,8 @@ static void u_run(LibJob *lj) {
             int final = 0;
             VkPipeline f = gpl_link(&lj->s, &lj->k, lj->l, 1, &final);   // releases P.lock while linking
             if (f && !p->info.pipeline) {
-                p->fast = p->info.pipeline = f;
+                p->fast = f;
+                __atomic_store_n(&p->info.pipeline, f, __ATOMIC_RELEASE);
                 job_lower(p->job);   // its job now only does the optimised build
             } else if (f) {
                 vkDestroyPipeline(P.device, f, NULL);   // the job published one meanwhile
@@ -2541,7 +2600,9 @@ static void pipe_worker(void *arg) {
             VkPipeline f = gpl_link(&j->s, &j->k, j->p->lay, 1, &final);   // releases P.lock while building
             j->p->fast_tried = 1;
             if (f && !j->p->info.pipeline) {
-                j->p->fast = j->p->info.pipeline = f, P.g.wlinks++;
+                j->p->fast = f;
+                __atomic_store_n(&j->p->info.pipeline, f, __ATOMIC_RELEASE);
+                P.g.wlinks++;
                 plat_cond_broadcast(&done_cv);
                 j->low = 1, j->worker = -1, P.g.requeued++;
                 j->prev = NULL, j->next = A.low;
@@ -2557,8 +2618,12 @@ static void pipe_worker(void *arg) {
         plat_mutex_unlock(&P.lock);
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
         plat_mutex_lock(&P.lock);
-        if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
-        if (pipe && j->p->fast) P.g.swaps++;
+        if (pipe || !j->p->fast) __atomic_store_n(&j->p->info.pipeline, pipe, __ATOMIC_RELEASE);   // a failed optimised build keeps the fast-linked one
+        if (pipe && j->p->fast) {
+            P.g.swaps++;
+            retire_fast_locked(j->p->fast);
+            j->p->fast = VK_NULL_HANDLE;
+        }
         j->p->building = 0;
         j->p->job = NULL;
         if (pipe) {
@@ -2885,7 +2950,8 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
         }
         if (final) p->fast_tried = 1;
         if (f && !p->info.pipeline) {
-            p->fast = p->info.pipeline = f;
+            p->fast = f;
+            __atomic_store_n(&p->info.pipeline, f, __ATOMIC_RELEASE);
             job_lower(p->job);
             plat_cond_broadcast(&done_cv);
         } else if (f) {
@@ -2940,8 +3006,12 @@ static void warm_builder(void *arg) {
         plat_mutex_unlock(&P.lock);
         VkPipeline pipe = create_graphics(&j->s, &j->k, j->l, j->fs_off);
         plat_mutex_lock(&P.lock);
-        if (pipe || !j->p->fast) j->p->info.pipeline = pipe;   // a failed optimised build keeps the fast-linked one
-        if (pipe && j->p->fast) P.g.swaps++;
+        if (pipe || !j->p->fast) __atomic_store_n(&j->p->info.pipeline, pipe, __ATOMIC_RELEASE);   // a failed optimised build keeps the fast-linked one
+        if (pipe && j->p->fast) {
+            P.g.swaps++;
+            retire_fast_locked(j->p->fast);
+            j->p->fast = VK_NULL_HANDLE;
+        }
         j->p->building = 0;
         j->p->job = NULL;
         if (pipe) {
@@ -3960,6 +4030,8 @@ void vk_pipeline_shutdown(void) {
     vk_pipeline_save();
     plat_mutex_lock(&P.lock);
     vkDeviceWaitIdle(P.device);
+    for (int i = 0; i < nretired_fast; i++) vkDestroyPipeline(P.device, retired_fast[i].p, NULL);
+    free(retired_fast), retired_fast = NULL, nretired_fast = cap_retired_fast = 0;
     for (int i = 0; i < PIPE_BUCKETS; i++) {
         for (Pipe *p = pipes[i], *n; p; p = n) {
             n = p->next;

@@ -348,13 +348,15 @@ HOST_OVERRIDE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", ov_nsd_resolve);
 // (round 15 crashes). Here a task completes at once and reports the network as unavailable. The object's first
 // 8 bytes hold the host record (the task's real size is unknown; every SDK object is larger than a pointer).
 #define ACCOUNT_R_NSA_UNAVAILABLE 0x1907cu   // account module 124, description 200: a failure the caller handles
-typedef struct { uint8_t event[0x40]; int bound; } HostTask;   // event: an nn::os::SystemEventType (0x30 bytes)
+#define HOST_TASK_ALLOC 0x50u
+typedef struct { uint8_t event[0x40]; int bound; } HostTask;   // event: an nn::os::SystemEventType (0x30 bytes), below 2^39
+_Static_assert(sizeof(HostTask) <= HOST_TASK_ALLOC, "HostTask fits in HOST_TASK_ALLOC");
 
 static HostTask *task_of(Cpu *c, void *obj) {
     if (!obj) return NULL;
     HostTask **slot = obj;
     if (!*slot) {
-        *slot = calloc(1, sizeof **slot);
+        *slot = mem_kernel_alloc(HOST_TASK_ALLOC, 16);
         if (!*slot) rt_fatal("net: task allocation");
     }
     if (!(*slot)->bound) {
@@ -370,9 +372,11 @@ static void task_done(HostTask *t) {
 // AsyncEnsureNetworkClockAvailabilityTask(): C1 / ~: the record
 static void ov_clock_task_ctor(Cpu *c) { *(void **)arg_p(c, 0) = NULL; }
 static void ov_task_dtor(Cpu *c) {
-    void **slot = arg_p(c, 0);
+    HostTask **slot = arg_p(c, 0);
     if (slot && *slot) {
-        free(*slot);   // the bound SystemEventType's kernel handles stay (as for any undestroyed guest event)
+        HostTask *t = *slot;
+        if (t->bound) kern_unbind_system_event(c, (uint64_t)(uintptr_t)t->event, 1);
+        mem_kernel_free(t, HOST_TASK_ALLOC);
         *slot = NULL;
     }
 }

@@ -90,6 +90,9 @@ struct GfxShader {
     uint32_t mvprev_banks;                                 // .res.json "mvprev_banks" (patch 0015), 0 none
     uint32_t omap;                                         // FS: .res.json "frag_out_map", the colour components it writes
                                                            // (4 bits per target, the SPH omap); 0 unknown (older translations)
+    uint32_t queried_slots;                                // tex_queried | img_queried from .res.json
+    uint64_t spirv_fnv;                                    // FNV-1a 64-bit hash over in-memory SPIR-V bytes
+    uint8_t has_retype;                                    // 1 when any resource may need bind-time retyping
 };
 
 static PlatMutex cache_lock = PLAT_MUTEX_INIT;                  // memory cache
@@ -618,7 +621,17 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     s->reflection = (char *)res;
     s->reflection_size = res_size;
     reflect(s);
-    if (s->stage == GFX_STAGE_FS) vk_hdr_shader_swap(&s->spirv, &s->words);   // the in-memory copy; the cache keeps its own
+    if (s->stage == GFX_STAGE_FS) {
+        uint32_t *before = s->spirv;
+        uint64_t wbefore = s->words;
+        vk_hdr_shader_swap(&s->spirv, &s->words);   // the in-memory copy; the cache keeps its own
+        if (s->spirv != before || s->words != wbefore) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            const uint8_t *b = (const uint8_t *)s->spirv;
+            for (uint64_t i = 0; b && i < s->words * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+            s->spirv_fnv = h;
+        }
+    }
     return s;
 }
 
@@ -876,6 +889,13 @@ out:
     free(cc);
 }
 
+static uint32_t json_slot_mask(const char *js, const char *name);
+
+static int res_ubo_tex(const GfxShaderRes *r) {
+    int b = r->cbuf_full & 0xffff;
+    return r->slot < 0 && r->cbuf_full >= 0 && b >= 3 && b - 3 < 18;
+}
+
 static void reflect(GfxShader *s) {
     static const char *const kinds[GFX_RES_KINDS] = {"cbufs", "sbufs", "textures", "images"};
     const char *js = s->reflection;
@@ -885,13 +905,33 @@ static void reflect(GfxShader *s) {
              : !strcmp(stage, "ms") ? GFX_STAGE_MS : !strcmp(stage, "gs") ? GFX_STAGE_GS : GFX_STAGE_VS;
     s->mvprev_banks = (uint32_t)json_int(js, js + strlen(js), "mvprev_banks", 0);
     s->omap = s->stage == GFX_STAGE_FS ? (uint32_t)json_int(js, js + strlen(js), "frag_out_map", 0) : 0;
+    s->queried_slots = json_slot_mask(js, "tex_queried") | json_slot_mask(js, "img_queried");
     for (int k = 0; k < GFX_RES_KINDS; k++) {
         int count = json_objects(js, kinds[k], NULL, s, k);
         s->res[k] = calloc(count ? count : 1, sizeof *s->res[k]);
         json_objects(js, kinds[k], add_res, s, k);
     }
+    free(s->reflection);
+    s->reflection = NULL;
+    s->reflection_size = 0;
     reflect_spirv(s);
     patch_txd_transpose(s);
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint8_t *b = (const uint8_t *)s->spirv;
+    for (uint64_t i = 0; b && i < s->words * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    s->spirv_fnv = h;
+    uint8_t rt = 0;
+    for (int i = 0; i < s->nres[GFX_RES_TEX] && !rt; i++) {
+        const GfxShaderRes *r = &s->res[GFX_RES_TEX][i];
+        if ((r->type & 0xffff) == 3 && r->slot < 0 && !r->separate && r->count <= 1 && r->binding < 32 && res_ubo_tex(r))
+            rt = 1;
+    }
+    for (int i = 0; i < s->nres[GFX_RES_IMG] && !rt; i++) {
+        const GfxShaderRes *r = &s->res[GFX_RES_IMG][i];
+        if (!r->format && r->slot < 0 && !r->pool && r->count <= 1 && r->binding < 32 && res_ubo_tex(r))
+            rt = 1;
+    }
+    s->has_retype = rt;
 }
 
 // ---- use masks (see the cache key at the top)
@@ -915,7 +955,7 @@ static uint32_t json_slot_mask(const char *js, const char *name) {
 }
 
 static UseMask use_of(const GfxShader *s) {
-    UseMask m = {json_slot_mask(s->reflection, "tex_queried") | json_slot_mask(s->reflection, "img_queried"), 0, 0};
+    UseMask m = {s->queried_slots, 0, 0};
     if (s->stage == GFX_STAGE_VS) m.attrs = s->in_mask;
     else if (s->stage == GFX_STAGE_FS) m.fouts = s->out_mask & 0xff;
     return m;
@@ -1931,7 +1971,11 @@ int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res)
 
 // The slots of the use mask: answers outside it select the same translation (mask_answers), so a caller may leave
 // their texture and image types zero. Parses the reflection: callers keep the result.
-uint32_t gfx_shader_slot_mask(const GfxShader *s) { return use_of(s).slots; }
+uint32_t gfx_shader_slot_mask(const GfxShader *s) { return s ? s->queried_slots : 0; }
+
+uint64_t gfx_shader_spirv_hash(const GfxShader *s) { return s ? s->spirv_fnv : 0; }
+
+int gfx_shader_has_retype(const GfxShader *s) { return s ? s->has_retype : 0; }
 
 uint32_t gfx_shader_inputs(const GfxShader *s, GfxShaderIo io[32]) {
     if (io) memcpy(io, s->in, sizeof s->in);

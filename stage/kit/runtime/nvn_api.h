@@ -42,7 +42,8 @@ typedef struct {                                           // NVNmappingRequest 
 _Static_assert(sizeof(nvn_mapping_t) == 0x28, "NVNmappingRequest stride");
 
 const pool_t *nvn_pool_find(uint64_t addr, uint64_t len);  // GPU-visible pool holding [addr, addr+len], NULL if none
-uint64_t nvn_new_serial(void);                             // next tex_t / prog_t serial, from 1
+uint64_t nvn_new_serial(void);                             // next tex_t serial, from 1
+uint64_t nvn_new_prog_serial(void);                        // next prog_t serial, separate from transient tex_t churn
 uint64_t nvn_fence_last(void);                             // fence value of the newest submit (0 before the first)
 int nvn_depth_minus_w(void);                               // 1 after DeviceSetDepthMode(NEAR_IS_MINUS_W), else 0
 extern int nvn_submits_in_frame;                           // nvnQueueSubmitCommands calls since the last present (NX2NAVI_SUBMIT_FINISH)
@@ -69,6 +70,7 @@ extern GfxStats gfx_counters;                              // behind gfx_stats()
 // The live texture whose storage starts at mem, copied into *out; 0 if none. The game re-initializes transient textures
 // at the same pool memory without registering them again, so a registered serial that was finalized since resolves here.
 int nvn_tex_live_at(const void *mem, tex_t *out);
+void nvn_tex_live_purge(const void *mem, uint64_t size);
 // Byte offset of a view's first level and layer inside the texture storage (nvnTextureGetViewOffset); v may be NULL.
 uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 
@@ -99,6 +101,7 @@ static inline const op_hdr *nvn_op_next(const op_hdr *h) { return (const op_hdr 
 static inline const void *nvn_op_payload(const op_hdr *h) { return h + 1; }
 int nvn_handle_live(uint64_t handle);                      // 1 while the handle's copy exists (its control memory was
                                                            // not added again)
+void nvn_handle_finalize(uint64_t handle);                 // DeviceFinalizeCommandHandle: retires the handle's copy
 uint64_t nvn_handle_bytes(uint64_t handle);                // bytes of the copy, OP_BEGIN to OP_END; 0 if not live
 uint64_t nvn_submit_count(void);                           // QueueSubmitCommands calls so far
 // Submits a texture pin outlives its last tex_pin and the release of the last recording copy naming it: about 20 s at
