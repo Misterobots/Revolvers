@@ -67,7 +67,7 @@ copy <build>\pipeline-keys.bin stage\kit\tools\data\orbitals\
 
 ### Automated Releases
 
-Pushing a version tag (e.g., `git tag v1.3 && git push origin v1.3`) triggers [.github/workflows/release.yml](.github/workflows/release.yml) on `windows-latest`, which compiles `Orbitals-Builder-Setup.exe`, packages `Orbitals-v<version>-Windows-x64.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release with auto-generated notes. You can also run it manually from the **Actions** tab.
+Merging any PR to `main` that bumps `MyAppVersion` in `orbitals-builder.iss` (or pushing a `v*` tag directly) triggers [.github/workflows/release.yml](.github/workflows/release.yml) on `windows-latest`, which automatically creates the `v<version>` tag if it does not exist, compiles `Orbitals-Builder-Setup.exe`, packages `Orbitals-v<version>-Windows-x64.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release with auto-generated notes. You can also run it manually from the **Actions** tab.
 ## License & Notices
 
 See [LICENSE](LICENSE), [LICENSE-ADDITIONS](LICENSE-ADDITIONS), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
