@@ -64,6 +64,10 @@ copy <build>\pipeline-keys.bin stage\kit\tools\data\orbitals\
 ```
 
 **Release zip** (`Orbitals-v<version>-Windows-x64.zip`): `recomplauncher.json`, `nx2navi.ini` and the contents of `sidecars/` at the top, and `kit/` without `*.bak*` files. Never include game files. Setup runs with the translator settings in the manifest's `prepare.env`, which must match `start.env`, because the shader cache is keyed by them.
+
+### Automated Releases
+
+Merging any PR to `main` that bumps `MyAppVersion` in `orbitals-builder.iss` (or pushing a `v*` tag directly) triggers [.github/workflows/release.yml](.github/workflows/release.yml) on `windows-latest`, which automatically creates the `v<version>` tag if it does not exist, compiles `Orbitals-Builder-Setup.exe`, packages `Orbitals-v<version>-Windows-x64.zip`, generates `SHA256SUMS.txt`, and publishes the GitHub Release with auto-generated notes. You can also run it manually from the **Actions** tab.
 ## License & Notices
 
 See [LICENSE](LICENSE), [LICENSE-ADDITIONS](LICENSE-ADDITIONS), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
