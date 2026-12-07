@@ -49,13 +49,21 @@
 
 typedef struct { uint8_t *nv12, *rgba; int w, h; int64_t ts; int eos; } Picture;
 typedef struct { uint8_t *data; size_t size; int64_t ts; int eos; } Sample;
+#define NSTRIPES 6
 typedef struct {
+    int phase, y0, y1, w, h;
+    uint8_t *nv12;
+    uint16_t *Y16, *U16, *V16;
+    uint8_t *rgba;
+} Stripe;
+
+typedef struct Video {
     PlatMutex lock;          // queues, frames, flags
     PlatMutex codec;         // dav1d: the decoder thread while it decodes, Flush / Finalize
     PlatCond work;           // a sample arrived, or quit
     PlatThread *thread;
     Dav1dContext *dav1d;
-    uint8_t in_ev[0x40], out_ev[0x40];   // nn::os::SystemEventType each
+    uint8_t *ev_mem;         // 0x80 bytes in guest-visible kernel region: in_ev (+0x00), out_ev (+0x40)
     int in_bound, out_bound;
     uint64_t frame[NFRAMES];
     int busy[NFRAMES], nframe;
@@ -66,20 +74,32 @@ typedef struct {
     int quit, eos_queued;
     uint64_t generation;     // bumped by Flush: pictures of an older one are dropped
     uint64_t decoded, shown;
+    // Reusable deband planes and persistent stripe worker threads (decoder thread only)
+    uint16_t *y16, *u16, *v16;
+    int plane_w, plane_h;
+    PlatMutex st_lock;
+    PlatCond st_go, st_done;
+    PlatThread *workers[NSTRIPES - 1];
+    int worker_idx[NSTRIPES - 1];
+    int nworkers, st_pending, st_quit;
+    uint64_t st_seq;
+    Stripe st_job[NSTRIPES];
 } Video;
+
+typedef struct { Video *v; int idx; } WorkerArg;
 
 static Video *video_of(void *obj) { return obj ? *(Video **)obj : NULL; }
 
 // under v->lock
 static void update_events(Video *v) {
     int ready = v->qn < QREADY && v->in_n < QREADY && !v->eos_queued;
-    if (v->in_bound) {
-        if (ready) kern_signal_system_event((uint64_t)(uintptr_t)v->in_ev);
-        else kern_clear_system_event((uint64_t)(uintptr_t)v->in_ev);
+    if (v->in_bound && v->ev_mem) {
+        if (ready) kern_signal_system_event((uint64_t)(uintptr_t)v->ev_mem);
+        else kern_clear_system_event((uint64_t)(uintptr_t)v->ev_mem);
     }
-    if (v->out_bound) {
-        if (v->qn) kern_signal_system_event((uint64_t)(uintptr_t)v->out_ev);
-        else kern_clear_system_event((uint64_t)(uintptr_t)v->out_ev);
+    if (v->out_bound && v->ev_mem) {
+        if (v->qn) kern_signal_system_event((uint64_t)(uintptr_t)(v->ev_mem + 0x40));
+        else kern_clear_system_event((uint64_t)(uintptr_t)(v->ev_mem + 0x40));
     }
 }
 
@@ -179,16 +199,9 @@ static void to_rgba(const uint16_t *Y, const uint16_t *U, const uint16_t *V, uin
     }
 }
 
-// The overlay conversion runs in NSTRIPES horizontal stripes on short-lived threads, in two phases (deband every
+// The overlay conversion runs in NSTRIPES horizontal stripes on persistent worker threads, in two phases (deband every
 // plane, then convert), since the convert reads chroma rows of the neighbouring stripe. One thread took 27 ms per
 // 1080p frame: too slow for 60 fps.
-#define NSTRIPES 6
-typedef struct {
-    int phase, y0, y1, w, h;
-    uint8_t *nv12;
-    uint16_t *Y16, *U16, *V16;
-    uint8_t *rgba;
-} Stripe;
 // The debanded planes back into the NV12 frame (the game converts it itself), with a 4x4 ordered dither: the
 // 4 fraction bits become texel-sized noise instead of bands.
 static void to_nv12(const Stripe *t) {
@@ -222,24 +235,52 @@ static void stripe_run(void *arg) {
         to_nv12(t);
     }
 }
-static void run_stripes(Stripe base) {
-    Stripe st[NSTRIPES];
-    PlatThread *th[NSTRIPES] = {0};
-    int rows = ((base.h + NSTRIPES - 1) / NSTRIPES + 1) & ~1;   // even: chroma rows split at the same places
-    for (int i = 0; i < NSTRIPES; i++) {
-        st[i] = base;
-        st[i].y0 = i * rows < base.h ? i * rows : base.h;
-        st[i].y1 = (i + 1) * rows < base.h ? (i + 1) * rows : base.h;
-        if (i) th[i] = plat_thread_new(stripe_run, &st[i], "movie convert");
-        if (i && !th[i]) stripe_run(&st[i]);
+static void stripe_worker(void *arg) {
+    WorkerArg wa = *(WorkerArg *)arg;
+    free(arg);
+    Video *v = wa.v;
+    int idx = wa.idx;
+    uint64_t seen = 0;
+    plat_mutex_lock(&v->st_lock);
+    for (;;) {
+        while (v->st_seq == seen && !v->st_quit) plat_cond_wait(&v->st_go, &v->st_lock);
+        if (v->st_quit) break;
+        seen = v->st_seq;
+        Stripe job = v->st_job[idx];
+        plat_mutex_unlock(&v->st_lock);
+        stripe_run(&job);
+        plat_mutex_lock(&v->st_lock);
+        if (!--v->st_pending) plat_cond_signal(&v->st_done);
     }
-    stripe_run(&st[0]);
-    for (int i = 1; i < NSTRIPES; i++)
-        if (th[i]) plat_thread_join(th[i]);
+    plat_mutex_unlock(&v->st_lock);
+}
+
+static void run_stripes(Video *v, Stripe base) {
+    int rows = ((base.h + NSTRIPES - 1) / NSTRIPES + 1) & ~1;   // even: chroma rows split at the same places
+    plat_mutex_lock(&v->st_lock);
+    for (int i = 0; i < NSTRIPES; i++) {
+        v->st_job[i] = base;
+        v->st_job[i].y0 = i * rows < base.h ? i * rows : base.h;
+        v->st_job[i].y1 = (i + 1) * rows < base.h ? (i + 1) * rows : base.h;
+    }
+    int nw = v->nworkers;
+    if (nw > 0) {
+        v->st_pending = nw;
+        v->st_seq++;
+        plat_cond_broadcast(&v->st_go);
+    }
+    plat_mutex_unlock(&v->st_lock);
+    stripe_run(&v->st_job[0]);
+    for (int i = 1 + nw; i < NSTRIPES; i++) stripe_run(&v->st_job[i]);
+    if (nw > 0) {
+        plat_mutex_lock(&v->st_lock);
+        while (v->st_pending) plat_cond_wait(&v->st_done, &v->st_lock);
+        plat_mutex_unlock(&v->st_lock);
+    }
 }
 
 // One dav1d picture (8- or 10-bit 4:2:0) -> NV12 with 8-bit samples, and its RGBA; decoder thread
-static int make_picture(const Dav1dPicture *pic, Picture *p) {
+static int make_picture(Video *v, const Dav1dPicture *pic, Picture *p) {
     int w = pic->p.w, h = pic->p.h, hbd = pic->p.bpc > 8, sh = pic->p.bpc - 8;
     if (pic->p.layout != DAV1D_PIXEL_LAYOUT_I420) {
         static volatile int32_t logged;
@@ -282,13 +323,19 @@ static int make_picture(const Dav1dPicture *pic, Picture *p) {
             const char *e = cfg_get("NX2NAVI_MOVIE_DEBAND");
             deband_on = !(e && !strcmp(e, "0"));
         }
-        uint16_t *Y16 = malloc((size_t)w * h * 2), *U16 = malloc((size_t)w * h / 2), *V16 = malloc((size_t)w * h / 2);
-        if (!Y16 || !U16 || !V16) rt_fatal("movie: out of memory for a %dx%d frame", w, h);
+        if (v->plane_w != w || v->plane_h != h || !v->y16 || !v->u16 || !v->v16) {
+            free(v->y16), free(v->u16), free(v->v16);
+            v->y16 = malloc((size_t)w * h * 2);
+            v->u16 = malloc((size_t)w * h / 2);
+            v->v16 = malloc((size_t)w * h / 2);
+            if (!v->y16 || !v->u16 || !v->v16) rt_fatal("movie: out of memory for a %dx%d frame", w, h);
+            v->plane_w = w, v->plane_h = h;
+        }
+        uint16_t *Y16 = v->y16, *U16 = v->u16, *V16 = v->v16;
         Stripe base = {0, 0, 0, w, h, o, Y16, U16, V16, rgba};
         if (deband_on) {
-            run_stripes(base);
+            run_stripes(v, base);
         } else if (!rgba) {
-            free(Y16), free(U16), free(V16);
             *p = (Picture){o, rgba, w, h, pic->m.timestamp, 0};
             return 1;
         } else {
@@ -296,8 +343,7 @@ static int make_picture(const Dav1dPicture *pic, Picture *p) {
             for (size_t i = 0; i < (size_t)w * h / 4; i++) U16[i] = (uint16_t)(uv[2 * i] * 16), V16[i] = (uint16_t)(uv[2 * i + 1] * 16);
         }
         base.phase = 1;
-        run_stripes(base);
-        free(Y16), free(U16), free(V16);
+        run_stripes(v, base);
     }
     *p = (Picture){o, rgba, w, h, pic->m.timestamp, 0};
     return 1;
@@ -327,7 +373,7 @@ static void drain(Video *v, uint64_t gen) {
     Dav1dPicture pic = {0};
     while (dav1d_get_picture(v->dav1d, &pic) == 0) {
         Picture p;
-        int ok = make_picture(&pic, &p);
+        int ok = make_picture(v, &pic, &p);
         dav1d_picture_unref(&pic);
         if (ok) deliver(v, p, gen);
     }
@@ -383,14 +429,28 @@ static void decoder_thread(void *arg) {
 }
 
 static void stop_thread(Video *v) {
-    if (!v->thread) return;
-    plat_mutex_lock(&v->lock);
-    v->quit = 1;
-    plat_cond_broadcast(&v->work);
-    plat_mutex_unlock(&v->lock);
-    plat_thread_join(v->thread);
-    v->thread = NULL;
-    v->quit = 0;
+    if (v->thread) {
+        plat_mutex_lock(&v->lock);
+        v->quit = 1;
+        plat_cond_broadcast(&v->work);
+        plat_mutex_unlock(&v->lock);
+        plat_thread_join(v->thread);
+        v->thread = NULL;
+        v->quit = 0;
+    }
+    if (v->nworkers) {
+        plat_mutex_lock(&v->st_lock);
+        v->st_quit = 1;
+        plat_cond_broadcast(&v->st_go);
+        plat_mutex_unlock(&v->st_lock);
+        for (int i = 0; i < v->nworkers; i++) {
+            plat_thread_join(v->workers[i]);
+            v->workers[i] = NULL;
+        }
+        v->nworkers = 0;
+        v->st_quit = 0;
+        v->st_seq = 0;
+    }
 }
 
 static void finalize(Video *v) {
@@ -398,6 +458,9 @@ static void finalize(Video *v) {
     plat_mutex_lock(&v->codec);
     if (v->dav1d) dav1d_close(&v->dav1d);
     plat_mutex_unlock(&v->codec);
+    free(v->y16), free(v->u16), free(v->v16);
+    v->y16 = v->u16 = v->v16 = NULL;
+    v->plane_w = v->plane_h = 0;
     plat_mutex_lock(&v->lock);
     clear_queues(v);
     memset(v->busy, 0, sizeof v->busy);
@@ -410,8 +473,14 @@ static void ov_ctor(Cpu *c) { *(Video **)arg_p(c, 0) = NULL; }
 static void ov_dtor(Cpu *c) {
     Video **slot = arg_p(c, 0);
     if (!slot || !*slot) return;
-    finalize(*slot);
-    free(*slot);   // the bound events' kernel handles stay, as for any guest event never destroyed
+    Video *v = *slot;
+    finalize(v);
+    if (v->ev_mem) {
+        if (v->in_bound) kern_unbind_system_event(c, (uint64_t)(uintptr_t)v->ev_mem, 1);
+        if (v->out_bound) kern_unbind_system_event(c, (uint64_t)(uintptr_t)(v->ev_mem + 0x40), 1);
+        mem_kernel_free(v->ev_mem, 0x80);
+    }
+    free(v);
     *slot = NULL;
     gfx_movie_stop();
 }
@@ -424,6 +493,10 @@ static void ov_initialize(Cpu *c) {
         plat_mutex_init(&(*slot)->lock);
         plat_mutex_init(&(*slot)->codec);
         plat_cond_init(&(*slot)->work);
+        plat_mutex_init(&(*slot)->st_lock);
+        plat_cond_init(&(*slot)->st_go);
+        plat_cond_init(&(*slot)->st_done);
+        (*slot)->ev_mem = mem_kernel_alloc(0x80, 16);
     }
     Video *v = *slot;
     finalize(v);
@@ -436,6 +509,14 @@ static void ov_initialize(Cpu *c) {
     s.max_frame_delay = 0;
     int r = dav1d_open(&v->dav1d, &s);
     if (r < 0) rt_fatal("movie: dav1d_open failed (%d)", r);
+    for (int i = 1; i < NSTRIPES; i++) {
+        WorkerArg *wa = malloc(sizeof *wa);
+        if (!wa) break;
+        *wa = (WorkerArg){v, i};
+        PlatThread *wt = plat_thread_new(stripe_worker, wa, "movie convert");
+        if (!wt) { free(wa); break; }
+        v->workers[v->nworkers++] = wt;
+    }
     v->thread = plat_thread_new(decoder_thread, v, "movie decoder");
     if (!v->thread) rt_fatal("movie: cannot start the decoder thread");
     rt_log("movie: video decoder up (AV1 via dav1d %s on its own thread; mime %u, output format %u, mode %u)",
@@ -485,8 +566,8 @@ static void ov_register(Cpu *c) {
 static void get_event(Cpu *c, int input) {
     Video *v = video_of(arg_p(c, 0));
     uint64_t *out = arg_p(c, 1);
-    if (!v || !out) rt_fatal("movie: Get%sReadyEvent before Initialize", input ? "Input" : "Output");
-    uint8_t *ev = input ? v->in_ev : v->out_ev;
+    if (!v || !v->ev_mem || !out) rt_fatal("movie: Get%sReadyEvent before Initialize", input ? "Input" : "Output");
+    uint8_t *ev = input ? v->ev_mem : v->ev_mem + 0x40;
     int *bound = input ? &v->in_bound : &v->out_bound;
     if (!*bound) {
         kern_bind_system_event(c, (uint64_t)(uintptr_t)ev, 0);

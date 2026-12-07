@@ -772,11 +772,12 @@ static void camera_overlay(void) {
     if (ok && serve_generated(CAMPACK, base, out, out_n, "camera", "camera speed", keeps)) cam_pack_served();
 }
 
-// Unreal's command line (UECommandLine.txt, read once at start): the original with NX2NAVI_UE_ARGS appended. The game's
-// settings menu rows (ue_settings.c) write that key: console variables (-dpcvars, -ExecCmds) and engine switches.
+// Unreal's command line (UECommandLine.txt, read once at start): the original with ue_settings.c + NX2NAVI_UE_ARGS appended.
+extern int ue_cmdline_extra(char *out, size_t cap);
 static void ue_cmdline_overlay(void) {
-    const char *extra = cfg_get("NX2NAVI_UE_ARGS");
-    if (!extra || !*extra) return;
+    char composed[1536];
+    if (!ue_cmdline_extra(composed, sizeof composed)) return;
+    const char *extra = composed;
     static const char keeps[] = "the game keeps its own settings";
     Overlay *base;
     size_t n;

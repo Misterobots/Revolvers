@@ -110,16 +110,13 @@ static void ov_states_joycon(Cpu *c) { npad_states(c, 0); }
 // void SetNpadJoyHoldType(NpadJoyHoldType type)
 static void ov_hold_type(Cpu *c) {
     int64_t t = (int32_t)arg_x(c, 0);
-    if (t < 0 || t > 1) rt_fatal("nn::hid::SetNpadJoyHoldType: invalid hold type %lld", (long long)t);
+    if (t < 0 || t > 1) rt_log("nn::hid::SetNpadJoyHoldType: ignoring out-of-range hold type %lld", (long long)t);
 }
 
-// void DisconnectNpad(const NpadIdType &id): only the controller in use (handheld mode disconnects player 1)
+// void DisconnectNpad(const NpadIdType &id): log without permanently dropping P1 input during in-game controller menus
 static void ov_disconnect(Cpu *c) {
     uint32_t id = *need_id(c, 0, "DisconnectNpad");
-    if (id != pad_id()) return;
-    plat_mutex_lock(&lock);
-    allowed = 0;
-    plat_mutex_unlock(&lock);
+    rt_log("nn::hid::DisconnectNpad(id=%#x): keeping virtual host controller active", id);
 }
 
 // Result ShowControllerSupport(ControllerSupportResultInfo *out, const ControllerSupportArg &arg): the one controller
@@ -231,8 +228,10 @@ static void ov_vibration_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
     int max = (int)arg_x(c, 1);
     uint32_t id = handle_id(c, "GetVibrationDeviceHandles");
-    if (!out || max <= 0 || __builtin_popcount(style) != 1)
-        rt_fatal("nn::hid::GetVibrationDeviceHandles: invalid arguments (count %d, styles %#x)", max, style);
+    if (!out || max <= 0 || !style) {
+        ret_x(c, 0);
+        return;
+    }
     static volatile int32_t asked;
     rumble_cfg();
     // strength 0 keeps the devices (silent), so the menu can turn rumble up again
@@ -281,19 +280,26 @@ static const uint32_t *need_handle(const void *p, const char *fn) {
     return p;
 }
 
-// The vibration device (0 left, 1 right) a handle names on the connected controller, or -1 (logged once).
-static int vibration_side(const uint32_t *h, const char *fn) {
-    uint32_t v = *need_handle(h, fn), dev = v >> 16 & 0xff;
-    if ((v & 0xff) == pad_style_index() && (v >> 8 & 0xff) == pad_id() && dev < 2) return (int)dev;
+// The vibration device (0 left, 1 right) and player (0 P1, 1 P2) a handle names, or -1.
+static int vibration_target(const uint32_t *h, const char *fn, int *player_out) {
+    uint32_t v = *need_handle(h, fn), dev = v >> 16 & 0xff, id = v >> 8 & 0xff, st = v & 0xff;
+    if (dev < 2 && (st == pad_style_index() || st == STYLE_INDEX_FULL_KEY || st == STYLE_INDEX_HANDHELD)) {
+        if (id == pad_id()) { if (player_out) *player_out = 0; return (int)dev; }
+        if (!ov_handheld() && id == 1) { if (player_out) *player_out = 1; return (int)dev; }
+    }
     static volatile int32_t warned;
-    once(&warned, "hid: vibration call for handle %#x, not a device of the connected controller: ignored", v);
+    once(&warned, "hid: vibration call for handle %#x, not a device of a connected controller: ignored", v);
     return -1;
 }
+static int vibration_side(const uint32_t *h, const char *fn) { return vibration_target(h, fn, NULL); }
 
 static PlatMutex vib_lock = PLAT_MUTEX_INIT;
-static VibrationValue vib_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};   // vib_lock
-static uint64_t vib_at[2], sent_at;                                          // vib_lock
-static uint16_t sent_low, sent_high;                                         // vib_lock
+static VibrationValue vib_last[2][2] = {
+    {{0, 160, 0, 320}, {0, 160, 0, 320}},
+    {{0, 160, 0, 320}, {0, 160, 0, 320}}
+};   // [player][side], vib_lock
+static uint64_t vib_at[2][2], sent_at[2];                                    // vib_lock
+static uint16_t sent_low[2], sent_high[2];                                   // vib_lock
 static int vib_allowed = 1;                                                  // vib_lock: PermitVibration
 
 static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -> 0
@@ -301,16 +307,13 @@ static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -
 // neutral frequency), all at 320 Hz and above (the high band's), log scale between.
 static float light_share(float f) { return f > 160 ? (f < 320 ? log2f(f / 160) : 1) : 0; }
 
-// Switch HD rumble -> SDL_RumbleGamepad. Each side's two bands split by frequency between the heavy (low) and the light
-// (high) motor (light_share) and add up as energy per motor (root of the summed squares); the stronger side drives each
-// motor. A side the game has not updated for 250 ms is silent. Each send lasts 250 ms and is renewed every 50 ms while
-// the game streams, so the pad stops by itself when the game stops sending (pause, freeze). Under vib_lock.
-static void rumble_update(uint64_t now) {
+// Switch HD rumble -> SDL_RumbleGamepad per player (P1 and P2). Under vib_lock.
+static void rumble_update_player(int player, uint64_t now) {
     float heavy = 0, light = 0;
     rumble_cfg();
     for (int s = 0; s < 2 && vib_allowed; s++) {
-        if (!vib_at[s] || now - vib_at[s] > RUMBLE_STALE_NS) continue;
-        const VibrationValue *v = &vib_last[s];
+        if (!vib_at[player][s] || now - vib_at[player][s] > RUMBLE_STALE_NS) continue;
+        const VibrationValue *v = &vib_last[player][s];
         float al = clamp01(v->amp_low), ah = clamp01(v->amp_high), sl = light_share(v->freq_low), sh = light_share(v->freq_high);
         float h = sqrtf(al * (1 - sl) * al * (1 - sl) + ah * (1 - sh) * ah * (1 - sh));
         float l = sqrtf(al * sl * al * sl + ah * sh * ah * sh);
@@ -318,29 +321,29 @@ static void rumble_update(uint64_t now) {
         if (l > light) light = l;
     }
     uint16_t lo = motor(clamp01(heavy)), hi = motor(clamp01(light));
-    int changed = lo != sent_low || hi != sent_high, on = lo || hi;
-    if (changed ? on && now - sent_at < RUMBLE_MIN_GAP_NS : !on || now - sent_at < RUMBLE_REFRESH_NS) return;
-    input_rumble(lo, hi, on ? RUMBLE_MS : 0);
-    sent_low = lo, sent_high = hi, sent_at = now;
+    int changed = lo != sent_low[player] || hi != sent_high[player], on = lo || hi;
+    if (changed ? on && now - sent_at[player] < RUMBLE_MIN_GAP_NS : !on || now - sent_at[player] < RUMBLE_REFRESH_NS) return;
+    input_rumble_player(player, lo, hi, on ? RUMBLE_MS : 0);
+    sent_low[player] = lo, sent_high[player] = hi, sent_at[player] = now;
 }
 
-static void play(int side, const VibrationValue *v) {
+static void play_player(int player, int side, const VibrationValue *v) {
     if (!v) rt_fatal("nn::hid::detail::SendVibrationValue: null value");
-    if (side < 0) return;
+    if (side < 0 || player < 0 || player > 1) return;
     VibrationValue c = *v;
     if (!isfinite(c.amp_low) || !isfinite(c.amp_high) || !isfinite(c.freq_low) || !isfinite(c.freq_high)) c = vib_neutral;
     static volatile int32_t first, first_on;
     if (!plat_xchg32(&first, 1))
-        rt_log("hid: first vibration value from the game: %s %.2f@%.0f Hz %.2f@%.0f Hz", side ? "right" : "left",
+        rt_log("hid: first vibration value from the game: P%d %s %.2f@%.0f Hz %.2f@%.0f Hz", player + 1, side ? "right" : "left",
                (double)c.amp_low, (double)c.freq_low, (double)c.amp_high, (double)c.freq_high);
     if ((c.amp_low > 0.01f || c.amp_high > 0.01f) && !plat_xchg32(&first_on, 1))
-        rt_log("hid: first non-zero vibration from the game: %s %.2f@%.0f Hz %.2f@%.0f Hz", side ? "right" : "left",
+        rt_log("hid: first non-zero vibration from the game: P%d %s %.2f@%.0f Hz %.2f@%.0f Hz", player + 1, side ? "right" : "left",
                (double)c.amp_low, (double)c.freq_low, (double)c.amp_high, (double)c.freq_high);
     uint64_t now = kern_now_ns();
     plat_mutex_lock(&vib_lock);
-    vib_last[side] = c;
-    vib_at[side] = now;
-    rumble_update(now);
+    vib_last[player][side] = c;
+    vib_at[player][side] = now;
+    rumble_update_player(player, now);
     plat_mutex_unlock(&vib_lock);
 }
 
@@ -355,7 +358,9 @@ static void ov_vib_init(Cpu *c) {
 
 // Result detail::SendVibrationValue(const VibrationDeviceHandle &, const VibrationValue &)
 static void ov_vib_send(Cpu *c) {
-    play(vibration_side(arg_p(c, 0), "SendVibrationValue"), arg_p(c, 1));
+    int player = 0;
+    int side = vibration_target(arg_p(c, 0), "SendVibrationValue", &player);
+    play_player(player, side, arg_p(c, 1));
     ret_x(c, 0);
 }
 
@@ -365,7 +370,11 @@ static void ov_vib_send_many(Cpu *c) {
     const VibrationValue *v = arg_p(c, 1);
     int n = (int)arg_x(c, 2);
     if (n < 0 || (n && (!h || !v))) rt_fatal("nn::hid::detail::SendVibrationValues: invalid batch (%d values)", n);
-    for (int i = 0; i < n; i++) play(vibration_side(&h[i], "SendVibrationValues"), &v[i]);
+    for (int i = 0; i < n; i++) {
+        int player = 0;
+        int side = vibration_target(&h[i], "SendVibrationValues", &player);
+        play_player(player, side, &v[i]);
+    }
     ret_x(c, 0);
 }
 
@@ -373,10 +382,11 @@ static void ov_vib_send_many(Cpu *c) {
 static void ov_vib_actual(Cpu *c) {
     VibrationValue *out = arg_p(c, 0);
     if (!out) rt_fatal("nn::hid::detail::GetActualVibrationValue: null output");
-    int side = vibration_side(arg_p(c, 1), "GetActualVibrationValue");
+    int player = 0;
+    int side = vibration_target(arg_p(c, 1), "GetActualVibrationValue", &player);
     VibrationValue v = vib_neutral;
     plat_mutex_lock_shared(&vib_lock);
-    if (side >= 0) v = vib_last[side];
+    if (side >= 0) v = vib_last[player][side];
     plat_mutex_unlock_shared(&vib_lock);
     *out = v;
     ret_x(c, 0);
@@ -409,12 +419,14 @@ static void ov_vib_permitted(Cpu *c) {
     ret_x(c, 0);
 }
 
-// Result detail::PermitVibration(bool): off silences the gamepad at once
+// Result detail::PermitVibration(bool): off silences both gamepads at once
 static void ov_vib_permit(Cpu *c) {
     int on = (arg_x(c, 0) & 0xff) != 0;
+    uint64_t now = kern_now_ns();
     plat_mutex_lock(&vib_lock);
     vib_allowed = on;
-    rumble_update(kern_now_ns());
+    rumble_update_player(0, now);
+    rumble_update_player(1, now);
     plat_mutex_unlock(&vib_lock);
     ret_x(c, 0);
 }

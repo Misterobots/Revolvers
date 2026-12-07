@@ -21,8 +21,11 @@
 // ---------- Descriptor pools
 // NVNboolean nvnTexturePoolInitialize(NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t offset, int n)
 NVN_API(nvnTexturePoolInitialize) {
-    *(dpool_t *)arg_p(c, 0) = (dpool_t){arg_p(c, 1), (int64_t)arg_x(c, 2), (int32_t)arg_x(c, 3)};
-    NVN_LOG("TexturePool n=%d", (int)arg_x(c, 3));
+    int32_t n = (int32_t)arg_x(c, 3);
+    *(dpool_t *)arg_p(c, 0) = (dpool_t){arg_p(c, 1), (int64_t)arg_x(c, 2), n};
+    static volatile uint32_t logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) rt_log("nvn: TexturePoolInitialize n=%d", (int)n);
+    NVN_LOG("TexturePool n=%d", (int)n);
     ret_x(c, 1);
 }
 // void nvnTexturePoolFinalize(NVNtexturePool *tp)
@@ -190,6 +193,27 @@ int nvn_tex_live_at(const void *mem, tex_t *out) {
     return cur != NULL;
 }
 
+void nvn_tex_live_purge(const void *mem, uint64_t size) {
+    if (!mem || !size) return;
+    uint64_t lo = (uint64_t)(uintptr_t)mem;
+    for (;;) {
+        uint64_t keys[256];
+        tex_t *dead[256];
+        int n = 0;
+        plat_mutex_lock(&live_lock);
+        for (uint32_t i = 0; i < live.cap && n < 256; i++) {
+            if (!live.vals[i]) continue;
+            uint64_t k;
+            memcpy(&k, live.keys + (size_t)i * 8, 8);
+            if (k >= lo && k - lo < size) keys[n++] = k;
+        }
+        for (int i = 0; i < n; i++) dead[i] = nvn_hm_del(&live, &keys[i]);
+        plat_mutex_unlock(&live_lock);
+        for (int i = 0; i < n; i++) free(dead[i]);
+        if (n < 256) break;
+    }
+}
+
 // Releases the back end's texture and the live entry of an initialized texture object.
 static void tex_release(tex_t *o) {
     live_del(o);
@@ -255,7 +279,7 @@ NVN_API(nvnTextureGetFlags) { ret_x(c, (uint32_t)CTX(c)->d.flags); }
 NVN_API(nvnTextureGetWidth) { ret_x(c, CTX(c)->d.width); }
 NVN_API(nvnTextureGetHeight) { ret_x(c, CTX(c)->d.height); }
 NVN_API(nvnTextureGetDepth) { ret_x(c, CTX(c)->d.depth); }
-NVN_API(nvnTextureGetStorageSize) { ret_x(c, (uint32_t)(int)CTX(c)->L.size); }
+NVN_API(nvnTextureGetStorageSize) { ret_x(c, CTX(c)->L.size); }
 // NVNboolean nvnTextureCompare(const NVNtexture *a, const NVNtexture *b)
 NVN_API(nvnTextureCompare) {
     const tex_t *x = arg_p(c, 0), *y = arg_p(c, 1);
@@ -441,16 +465,17 @@ NVN_API(nvnSamplerInitialize) {
 NVN_API(nvnSamplerFinalize) { ((samp_t *)arg_p(c, 0))->magic = 0; }
 
 // ---------- Programs
-// NVNboolean nvnProgramInitialize(NVNprogram *p, NVNdevice *d)
-NVN_API(nvnProgramInitialize) {
-    prog_t *o = arg_p(c, 0);
-    memset(o, 0, sizeof *o);
-    o->magic = NVN_PROG_MAGIC;
-    ret_x(c, 1);
-}
 static void prog_release(prog_t *o) {
     if (o->serial) gfx_backend()->program_release(o);
     o->serial = 0;
+}
+// NVNboolean nvnProgramInitialize(NVNprogram *p, NVNdevice *d)
+NVN_API(nvnProgramInitialize) {
+    prog_t *o = arg_p(c, 0);
+    if (o->magic == NVN_PROG_MAGIC && o->serial) prog_release(o);
+    memset(o, 0, sizeof *o);
+    o->magic = NVN_PROG_MAGIC;
+    ret_x(c, 1);
 }
 // void nvnProgramFinalize(NVNprogram *p)
 NVN_API(nvnProgramFinalize) {
@@ -466,7 +491,7 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
     prog_release(o);
     o->nstage = (uint32_t)n;
     if (n) memcpy(o->sd, sd, (size_t)n * sizeof *sd);
-    o->serial = nvn_new_serial();
+    o->serial = nvn_new_prog_serial();
     NVN_LOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)o, n, n ? (unsigned long long)sd[0].data : 0ull);
     return 1;
 }
@@ -576,6 +601,7 @@ NVN_API(nvnProgramInitializeFromBuilder) {
         ret_x(c, 0);
         return;
     }
+    if (o->magic == NVN_PROG_MAGIC && o->serial) prog_release(o);
     memset(o, 0, sizeof *o);
     o->magic = NVN_PROG_MAGIC;
     int ok = prog_set_shaders(o, b->n, b->sd);
@@ -688,19 +714,58 @@ NVN_API(nvnWindowBuilderSetDefaults) {
 }
 NVN_API(nvnWindowBuilderSetDevice) { WB(c)->dev = arg_p(c, 1); }
 NVN_API(nvnWindowBuilderSetNativeWindow) { WB(c)->native = arg_p(c, 1); }
+// Host-side side table for NVN2 window metadata and >4 swapchain textures (keeps win_builder_t / win_t within nvn.h ABI sizes).
+#define WIN_MAX_TEX 8
+#define WIN_EXT_SLOTS 16
+typedef struct {
+    const void *obj;
+    NVNtexture *tex[WIN_MAX_TEX];
+    uint64_t avail[WIN_MAX_TEX];
+    uint64_t ticket[WIN_MAX_TEX];
+    int32_t color_space;
+    uint8_t has_hdr_disp, has_hdr_cont;
+    uint8_t hdr_disp[40];   // NVNhdrDisplayMetadata (10 x 4-byte fields)
+    uint8_t hdr_cont[8];    // NVNhdrContentMetadata (maxCLL, maxFALL)
+} win_ext_t;
+static win_ext_t win_ext[WIN_EXT_SLOTS];
+static uint32_t win_ext_rr;
+
+static win_ext_t *win_ext_find(const void *obj, int create) {
+    if (!obj) return NULL;
+    int empty = -1;
+    for (int i = 0; i < WIN_EXT_SLOTS; i++) {
+        if (win_ext[i].obj == obj) return &win_ext[i];
+        if (!win_ext[i].obj && empty < 0) empty = i;
+    }
+    if (!create) return NULL;
+    int slot = empty >= 0 ? empty : (int)(win_ext_rr++ % WIN_EXT_SLOTS);
+    memset(&win_ext[slot], 0, sizeof win_ext[slot]);
+    win_ext[slot].obj = obj;
+    return &win_ext[slot];
+}
+
+static void win_ext_clear(const void *obj) {
+    win_ext_t *e = win_ext_find(obj, 0);
+    if (e) memset(e, 0, sizeof *e);
+}
+
 // void nvnWindowBuilderSetTextures(NVNwindowBuilder *b, int n, NVNtexture *const *textures)
 NVN_API(nvnWindowBuilderSetTextures) {
     win_builder_t *b = WB(c);
     int n = (int)arg_x(c, 1);
     NVNtexture *const *t = arg_p(c, 2);
-    if (n < 0 || n > 4 || (n && !t)) rt_fatal("nvn: WindowBuilderSetTextures with %d textures at %p", n, (const void *)t);
+    if (n < 0 || n > WIN_MAX_TEX || (n && !t)) rt_fatal("nvn: WindowBuilderSetTextures with %d textures at %p", n, (const void *)t);
     b->ntex = n;
-    for (int i = 0; i < n; i++) b->tex[i] = t[i];
+    win_ext_t *e = win_ext_find(b, 1);
+    for (int i = 0; i < n; i++) {
+        if (i < 4) b->tex[i] = t[i];
+        if (e) e->tex[i] = t[i];
+    }
 }
 // NX2NAVI sets two active images; the limit bounds what WindowAcquireTexture hands out. No prototype in nvn.h.
 NVN_API(nvnWindowBuilderSetNumActiveTextures) {
     int n = (int)arg_x(c, 1);
-    if (n < 2 || n > 4) rt_fatal("nvn: unsupported active texture count %d", n);
+    if (n < 2 || n > WIN_MAX_TEX) rt_fatal("nvn: unsupported active texture count %d", n);
     WB(c)->active = n;
 }
 NVN_API(nvnWindowBuilderGetNumActiveTextures) {
@@ -710,37 +775,127 @@ NVN_API(nvnWindowBuilderGetNumActiveTextures) {
 NVN_API(nvnWindowSetNumActiveTextures) {
     win_t *w = WN(c);
     int n = (int)arg_x(c, 1);
-    if (n < 2 || n > w->ntex) rt_fatal("nvn: invalid active window texture count %d", n);
+    if (n < 2 || n > w->ntex) {
+        rt_log("nvn: WindowSetNumActiveTextures clamping %d to [2..%d]", n, w->ntex);
+        n = n < 2 ? 2 : w->ntex;
+    }
     w->active = n;
 }
 NVN_API(nvnWindowGetNumActiveTextures) {
     const win_t *w = WN(c);
     ret_x(c, (uint32_t)(w->active ? w->active : w->ntex));
 }
+NVN_API(nvnWindowBuilderSetColorSpace) {
+    win_ext_t *e = win_ext_find(WB(c), 1);
+    if (e) e->color_space = (int32_t)arg_x(c, 1);
+}
+NVN_API(nvnWindowBuilderGetColorSpace) {
+    const win_ext_t *e = win_ext_find(WB(c), 0);
+    ret_x(c, e ? (uint32_t)e->color_space : 0u);
+}
+NVN_API(nvnWindowBuilderSetHdrDisplayMetadata) {
+    win_ext_t *e = win_ext_find(WB(c), 1);
+    const void *p = arg_p(c, 1);
+    if (e && p) { memcpy(e->hdr_disp, p, sizeof e->hdr_disp); e->has_hdr_disp = 1; }
+}
+NVN_API(nvnWindowBuilderGetHdrDisplayMetadata) {
+    const win_ext_t *e = win_ext_find(WB(c), 0);
+    void *out = arg_p(c, 1);
+    if (out) {
+        if (e && e->has_hdr_disp) memcpy(out, e->hdr_disp, sizeof e->hdr_disp);
+        else memset(out, 0, sizeof e->hdr_disp);
+    }
+    ret_x(c, (e && e->has_hdr_disp) ? 1u : 0u);
+}
+NVN_API(nvnWindowBuilderSetHdrContentMetadata) {
+    win_ext_t *e = win_ext_find(WB(c), 1);
+    const void *p = arg_p(c, 1);
+    if (e && p) { memcpy(e->hdr_cont, p, sizeof e->hdr_cont); e->has_hdr_cont = 1; }
+}
+NVN_API(nvnWindowBuilderGetHdrContentMetadata) {
+    const win_ext_t *e = win_ext_find(WB(c), 0);
+    void *out = arg_p(c, 1);
+    if (out) {
+        if (e && e->has_hdr_cont) memcpy(out, e->hdr_cont, sizeof e->hdr_cont);
+        else memset(out, 0, sizeof e->hdr_cont);
+    }
+    ret_x(c, (e && e->has_hdr_cont) ? 1u : 0u);
+}
+NVN_API(nvnWindowSetHdrDisplayMetadata) {
+    win_ext_t *e = win_ext_find(WN(c), 1);
+    const void *p = arg_p(c, 1);
+    if (e && p) { memcpy(e->hdr_disp, p, sizeof e->hdr_disp); e->has_hdr_disp = 1; }
+}
+NVN_API(nvnWindowGetHdrDisplayMetadata) {
+    const win_ext_t *e = win_ext_find(WN(c), 0);
+    void *out = arg_p(c, 1);
+    if (out) {
+        if (e && e->has_hdr_disp) memcpy(out, e->hdr_disp, sizeof e->hdr_disp);
+        else memset(out, 0, sizeof e->hdr_disp);
+    }
+    ret_x(c, (e && e->has_hdr_disp) ? 1u : 0u);
+}
+NVN_API(nvnWindowSetHdrContentMetadata) {
+    win_ext_t *e = win_ext_find(WN(c), 1);
+    const void *p = arg_p(c, 1);
+    if (e && p) { memcpy(e->hdr_cont, p, sizeof e->hdr_cont); e->has_hdr_cont = 1; }
+}
+NVN_API(nvnWindowGetHdrContentMetadata) {
+    const win_ext_t *e = win_ext_find(WN(c), 0);
+    void *out = arg_p(c, 1);
+    if (out) {
+        if (e && e->has_hdr_cont) memcpy(out, e->hdr_cont, sizeof e->hdr_cont);
+        else memset(out, 0, sizeof e->hdr_cont);
+    }
+    ret_x(c, (e && e->has_hdr_cont) ? 1u : 0u);
+}
 NVN_API(nvnWindowBuilderSetPresentInterval) { WB(c)->interval = (int)arg_x(c, 1); }
+static void win_fence_clear(const win_t *o);
+
 // NVNboolean nvnWindowInitialize(NVNwindow *w, const NVNwindowBuilder *b)
 NVN_API(nvnWindowInitialize) {
     win_t *o = arg_p(c, 0);
     const win_builder_t *s = arg_p(c, 1);
+    win_fence_clear(o);
+    win_ext_clear(o);
     memset(o, 0, sizeof *o);
     o->magic = NVN_WIN_MAGIC;
     o->native = s->native;
     o->ntex = s->ntex;
     o->interval = s->interval;
     o->active = s->active ? s->active : s->ntex;
-    if (o->ntex < 2 || o->ntex > 4 || o->active < 2 || o->active > o->ntex) {
+    if (o->ntex < 2 || o->ntex > WIN_MAX_TEX || o->active < 2 || o->active > o->ntex) {
         rt_log("nvn: WindowInitialize with %d textures, %d active", o->ntex, o->active);
         ret_x(c, 0);
         return;
     }
     memcpy(o->tex, s->tex, sizeof o->tex);
+    const win_ext_t *be = win_ext_find(s, 0);
+    win_ext_t *we = win_ext_find(o, 1);
+    if (we) {
+        for (int i = 0; i < o->ntex; i++) we->tex[i] = (be && be->tex[i]) ? be->tex[i] : (i < 4 ? o->tex[i] : NULL);
+        if (be) {
+            we->color_space = be->color_space;
+            we->has_hdr_disp = be->has_hdr_disp;
+            we->has_hdr_cont = be->has_hdr_cont;
+            memcpy(we->hdr_disp, be->hdr_disp, sizeof we->hdr_disp);
+            memcpy(we->hdr_cont, be->hdr_cont, sizeof we->hdr_cont);
+        }
+    }
     const tex_t *t0 = (const tex_t *)o->tex[0];
     NVN_LOG("WindowInitialize %d textures, interval %d, first %ux%u format %#x", o->ntex, o->interval,
             t0 ? t0->d.width : 0, t0 ? t0->d.height : 0, t0 ? t0->d.format : 0);
     ret_x(c, 1);
 }
-// void nvnWindowFinalize(NVNwindow *w): nothing to release
-NVN_API(nvnWindowFinalize) { (void)c; }
+// void nvnWindowFinalize(NVNwindow *w)
+NVN_API(nvnWindowFinalize) {
+    win_t *o = arg_p(c, 0);
+    if (o) {
+        win_fence_clear(o);
+        win_ext_clear(o);
+        o->magic = 0;
+    }
+}
 NVN_API(nvnWindowSetPresentInterval) {
     win_t *o = WN(c);
     int v = (int)arg_x(c, 1);
@@ -790,17 +945,27 @@ static void sleep_until(uint64_t deadline) {
     }
 }
 
-// The submit fence of each window image's newest present (win_t has no room: a side table for the first windows).
-static struct { const win_t *w; uint64_t fence[4]; } img_fence[4];
+// The submit fence of each window image's newest present (win_t has no room: a side table for active windows).
+static struct { const win_t *w; uint64_t fence[WIN_MAX_TEX]; } img_fence[8];
+static uint32_t img_fence_rr;
 static uint64_t last_present_fence;   // the submit fence at the newest present of any window
 
 static uint64_t *img_fence_of(const win_t *o, int idx) {
-    if (idx < 0 || idx >= 4) return NULL;
-    for (int i = 0; i < 4; i++) {
+    if (idx < 0 || idx >= WIN_MAX_TEX) return NULL;
+    int empty = -1;
+    for (int i = 0; i < 8; i++) {
         if (img_fence[i].w == o) return &img_fence[i].fence[idx];
-        if (!img_fence[i].w) return img_fence[i].w = o, &img_fence[i].fence[idx];
+        if (!img_fence[i].w && empty < 0) empty = i;
     }
-    return NULL;
+    int slot = empty >= 0 ? empty : (int)(img_fence_rr++ % 8);
+    memset(&img_fence[slot], 0, sizeof img_fence[slot]);
+    img_fence[slot].w = o;
+    return &img_fence[slot].fence[idx];
+}
+
+static void win_fence_clear(const win_t *o) {
+    for (int i = 0; i < 8; i++)
+        if (img_fence[i].w == o) memset(&img_fence[i], 0, sizeof img_fence[i]);
 }
 
 // NVNwindowAcquireTextureResult nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *index): blocks here, not in the
@@ -813,7 +978,8 @@ NVN_API(nvnWindowAcquireTexture) {
     NVN_BLOCKING();
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
-    uint64_t at = idx < 4 ? o->avail[idx] : 0;
+    win_ext_t *we = idx >= 4 ? win_ext_find(o, 0) : NULL;
+    uint64_t at = idx < 4 ? o->avail[idx] : (we && idx < WIN_MAX_TEX ? we->avail[idx] : 0);
     if (at) {
         uint64_t p0 = perf_begin();
         sleep_until(at);
@@ -860,18 +1026,25 @@ NVN_API(nvnQueuePresentTexture) {
     res_present(c);  // resolution.c: a DLSS mode change sets the game's render size again, between frames
     wide_present();  // widescreen.c: Ocarina's DLSS render scale
     NVN_BLOCKING();
-    if (o->magic != NVN_WIN_MAGIC || idx < 0 || idx >= o->ntex || idx >= 4 || !o->tex[idx])
+    win_ext_t *we = win_ext_find(o, 0);
+    NVNtexture *ptex = (idx >= 0 && idx < 4) ? o->tex[idx] : (we && idx >= 0 && idx < WIN_MAX_TEX ? we->tex[idx] : NULL);
+    if (o->magic != NVN_WIN_MAGIC || idx < 0 || idx >= o->ntex || idx >= WIN_MAX_TEX || !ptex)
         rt_fatal("nvn: QueuePresentTexture of image %d on window %p", idx, (void *)o);
     o->presents++;
     nvn_submits_in_frame = 0;
     vi_note_present(o->presents);   // the frame history UE5 reads to release swapchain images
     if (o->presents <= 40) rt_log("nvn: present %llu (image %d)", (unsigned long long)o->presents, idx);
-    const tex_t *t = (const tex_t *)o->tex[idx];
+    const tex_t *t = (const tex_t *)ptex;
     uint64_t period = present_period(o), now = kern_now_ns();
     uint64_t slot = now + pace(&o->pace, now, period);
     gfx_backend()->present(t, o->crop, slot);
-    o->ticket[idx] = o->presents;
-    o->avail[idx] = slot + period;
+    if (idx < 4) {
+        o->ticket[idx] = o->presents;
+        o->avail[idx] = slot + period;
+    } else if (we) {
+        we->ticket[idx] = o->presents;
+        we->avail[idx] = slot + period;
+    }
     uint64_t *fe = img_fence_of(o, idx);
     if (fe) *fe = nvn_fence_last();   // the frame drawn into it (nvnWindowAcquireTexture waits for it)
     last_present_fence = nvn_fence_last();

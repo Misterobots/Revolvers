@@ -262,6 +262,44 @@ void input_direct_mouse_sample(int enabled, int32_t *dx, int32_t *dy) {
     plat_mutex_unlock(&lock);
 }
 
+// Live right-stick sensitivity (NX2NAVI_STICK_SENS, STICK_SENS_X/Y, INVERT_STICK_X/Y) and trigger deadzone.
+static int trigger_threshold(void) {
+    double pct = cfg_double("NX2NAVI_TRIGGER_DEADZONE");
+    if (pct < 0) pct = 0;
+    if (pct > 50) pct = 50;
+    int t = (int)lround(pct / 100.0 * 32767.0);
+    return t < 1024 ? 1024 : t;
+}
+
+static void apply_rstick_settings(int32_t sr[2]) {
+    double base = cfg_double("NX2NAVI_STICK_SENS");
+    double sx = cfg_double("NX2NAVI_STICK_SENS_X");
+    double sy = cfg_double("NX2NAVI_STICK_SENS_Y");
+    if (base < 0.1) base = 0.1; else if (base > 3.0) base = 3.0;
+    if (sx < 0.1) sx = 0.1; else if (sx > 3.0) sx = 3.0;
+    if (sy < 0.1) sy = 0.1; else if (sy > 3.0) sy = 3.0;
+    int invx = cfg_bool("NX2NAVI_INVERT_STICK_X");
+    int invy = cfg_bool("NX2NAVI_INVERT_STICK_Y");
+    if (base == 1.0 && sx == 1.0 && sy == 1.0 && !invx && !invy) return;
+    double x = sr[0] * base * sx * (invx ? -1.0 : 1.0);
+    double y = sr[1] * base * sy * (invy ? -1.0 : 1.0);
+    if (x > STICK_MAX) x = STICK_MAX; else if (x < -STICK_MAX) x = -STICK_MAX;
+    if (y > STICK_MAX) y = STICK_MAX; else if (y < -STICK_MAX) y = -STICK_MAX;
+    sr[0] = (int32_t)lround(x);
+    sr[1] = (int32_t)lround(y);
+}
+
+static void apply_mouse_axis_settings(int32_t *dx, int32_t *dy) {
+    double sx = cfg_double("NX2NAVI_MOUSE_SENS_X");
+    double sy = cfg_double("NX2NAVI_MOUSE_SENS_Y");
+    if (sx < 0.1) sx = 0.1; else if (sx > 3.0) sx = 3.0;
+    if (sy < 0.1) sy = 0.1; else if (sy > 3.0) sy = 3.0;
+    int invx = cfg_bool("NX2NAVI_INVERT_MOUSE_X");
+    int invy = cfg_bool("NX2NAVI_INVERT_MOUSE_Y");
+    if (sx != 1.0 || invx) *dx = (int32_t)lround(*dx * sx * (invx ? -1.0 : 1.0));
+    if (sy != 1.0 || invy) *dy = (int32_t)lround(*dy * sy * (invy ? -1.0 : 1.0));
+}
+
 static float mouse_sens = -1;              // NX2NAVI_MOUSE_SENS, 0 = mouse camera off; live (cfg_version)
 static unsigned mouse_sens_seen;
 
@@ -366,6 +404,7 @@ static void mouse_camera(int32_t out[2], int selector) {
         if (fr != frame) {
             double dt = age < 0.004 ? 0.004 : age > 0.1 ? 0.1 : age;
             ikb_mouse_take(&dx, &dy);
+            apply_mouse_axis_settings(&dx, &dy);
             input_mouse_stick(dx, dy, dt, mouse_sens_get(), held);
             frame = fr;
             t0 = now;
@@ -718,9 +757,10 @@ static int pad_physical(uint8_t pd[PAD_COUNT]) {
     SDL_UpdateGamepads();
     pad_follow();
     if (!pad || !SDL_GamepadConnected(pad)) return 0;
+    int trig = trigger_threshold();
     for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
-    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON;
-    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON;
+    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > trig;
+    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > trig;
     for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles
     if (!pad_pressed_logged) {   // once per primary: the log then shows that its presses arrive
         for (int p = PAD_SOUTH; p < PAD_COUNT && !pad_pressed_logged; p++)
@@ -772,7 +812,8 @@ static int xinput_read(uint8_t pd[PAD_COUNT], int32_t *raw) {
         {0x0080, PAD_RSTICK}, {0x0100, PAD_L}, {0x0200, PAD_R}, {0x0010, PAD_START}, {0x0020, PAD_BACK},
         {0x0004, PAD_DPAD_LEFT}, {0x0001, PAD_DPAD_UP}, {0x0008, PAD_DPAD_RIGHT}, {0x0002, PAD_DPAD_DOWN}};
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) pd[map[i].pad] = (w & map[i].bit) != 0;
-    pd[PAD_ZL] = st.pad.lt > 128, pd[PAD_ZR] = st.pad.rt > 128;
+    int xtrig = trigger_threshold() * 255 / 32767;
+    pd[PAD_ZL] = st.pad.lt > xtrig, pd[PAD_ZR] = st.pad.rt > xtrig;
     raw[0] = st.pad.lx, raw[1] = st.pad.ly, raw[2] = st.pad.rx, raw[3] = st.pad.ry;
     return 1;
 }
@@ -970,15 +1011,17 @@ int input_poll_p2(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int3
     int src = state > 0 ? p2_src : 0;
     if (src == 1 && pad2 && SDL_GamepadConnected(pad2)) {
         uint8_t pd[PAD_COUNT] = {0};
+        int trig = trigger_threshold();
         for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad2, pad_sdl[p]);
-        pd[PAD_ZL] = SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON;
-        pd[PAD_ZR] = SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON;
+        pd[PAD_ZL] = SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > trig;
+        pd[PAD_ZR] = SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > trig;
         for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) pd[p] = SDL_GetGamepadButton(pad2, pad_sdl[p]);
         b |= input_map_pad_buttons(pd, pad_layout_get());
         input_pad_stick(SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFTX),
                         -(int32_t)SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_LEFTY), stick_dead_get(0), sl);
         input_pad_stick(SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHTX),
                         -(int32_t)SDL_GetGamepadAxis(pad2, SDL_GAMEPAD_AXIS_RIGHTY), stick_dead_get(1), sr);
+        apply_rstick_settings(sr);
     } else if (src == 2 && ikb_foreground()) {
         uint8_t down[KEY_COUNT] = {0};
         for (int k = 1; k < KEY_COUNT; k++)
@@ -1009,7 +1052,10 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     if (state > 0) {
         binds_refresh();
         p2_pick();
-        if (state == 1 && pad) pad_read(&b, sl, sr);
+        if (state == 1 && pad) {
+            pad_read(&b, sl, sr);
+            apply_rstick_settings(sr);
+        }
         int pad_used = b || abs(sl[0]) > PAD_USED || abs(sl[1]) > PAD_USED || abs(sr[0]) > PAD_USED ||
                        abs(sr[1]) > PAD_USED, kbm_used = 0;
         const char *p1m = cfg_value("NX2NAVI_PLAYER1");
@@ -1108,7 +1154,8 @@ static volatile uint64_t g_block_closed, g_menu_closed;
 
 int input_cursor_allowed(void) {
     const char *in = cfg_get("NX2NAVI_INPUT");
-    return g_block != 1 && g_menu != 1 && mouse_sens_get() > 0 && !(in && !strcmp(in, "none")) && !menu_cursor_pointer();
+    int want = mouse_sens_get() > 0 || cfg_bool("NX2NAVI_CONFINE_CURSOR");
+    return g_block != 1 && g_menu != 1 && want && !(in && !strcmp(in, "none")) && !menu_cursor_pointer();
 }
 
 void input_block(int on) {
@@ -1248,18 +1295,24 @@ int input_rumble_triggers_enabled(void) {
     return cfg_bool("NX2NAVI_RUMBLE_TRIGGERS");
 }
 
-int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
+int input_rumble_player(int player, uint16_t low, uint16_t high, uint32_t ms) {
     int ok = 0;
     static int triggers = -1;
     static unsigned seen;
     if (triggers < 0 || seen != cfg_version()) seen = cfg_version(), triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
-    if (state == 1 && pad && pad_rumble) {
-        ok = SDL_RumbleGamepad(pad, low, high, ms);
-        if (triggers) SDL_RumbleGamepadTriggers(pad, high, high, ms);   // unsupported pads return false: ignored
+    SDL_Gamepad *gp = player == 1 ? pad2 : pad;
+    int can = player == 1 ? (gp && SDL_GamepadConnected(gp)) : (gp && pad_rumble);
+    if (state == 1 && can) {
+        ok = SDL_RumbleGamepad(gp, low, high, ms);
+        if (triggers) SDL_RumbleGamepadTriggers(gp, high, high, ms);   // unsupported pads return false: ignored
     }
     plat_mutex_unlock(&lock);
     return ok;
+}
+
+int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
+    return input_rumble_player(0, low, high, ms);
 }
 
 // SDL gamepad sensor axes (SDL_sensor.h, a gamepad held in front of you): x to the right, y up out of the face (lying

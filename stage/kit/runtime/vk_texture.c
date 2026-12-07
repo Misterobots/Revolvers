@@ -40,15 +40,17 @@ typedef struct Tex {
     TexVkFormat f;
     VmaAllocation alloc;          // own memory; NULL when bound into pool memory
     VmaAllocation bound_to;       // the pool memory it is bound into
-    uint32_t wgen;                // page generation of the last upload check
+    uint64_t alloc_bytes;         // own VRAM allocation bytes (0 when bound_to)
+    uint64_t wgen;                // page generation of the last upload check
     uint32_t checked;             // submit_epoch of the last check from a draw binding
     int uploaded, released;
-    uint32_t rel_serial;          // reg_serial when it was released: slots registered before then are stale (slot_resolve)
+    uint64_t rel_serial;          // reg_serial when it was released: slots registered before then are stale (slot_resolve)
+    uint64_t rel_frame;           // frame when it entered the released list
     uint32_t n_up;                // uploads of this entry (vk_texture_debug)
     int last_ch;                  // last vk_mem_changed result of make_fresh: 1 written, 0 clean, -1 not tracked
     struct Tex *next_at;          // other entries at the same storage address
     uint8_t gpu_dirty;            // mirrored, and the GPU wrote the image after the last write-back to the storage
-    uint32_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
+    uint64_t gpu_gen;             // page generation when the GPU write that set gpu_dirty was recorded
     uint64_t gpu_seq;             // order of that GPU write among all of them (gpu_writes)
     uint64_t gpu_fence;           // fence of the submission that made that write (0: not recorded in one)
     uint64_t run_frame;           // mirrored: the frame of the newest GPU write
@@ -82,6 +84,7 @@ typedef struct {
     view_t cview;
     uint8_t chas_view, used, has_view;
     uint64_t khash;               // hash of the descriptor key and view, 0 for CPU-written textures (vk_texture_slot_khash_locked)
+    uint64_t reg_serial;          // monotonic 64-bit registration serial
     view_t v;
     tex_t t;
 } TexSlot;
@@ -99,6 +102,7 @@ static SampSlot *sslots;
 static int nsslots;
 static nvn_hmap samplers = {.klen = sizeof(samp_par)};
 static int nreleased;
+static uint64_t rel_bytes;
 static Tex *rel_head, *rel_tail;   // released entries in release order (sweep_released drops from the head)
 static uint64_t n_uploads, n_reuploads;
 
@@ -142,7 +146,7 @@ static uint32_t agen[AGEN_N];
 // and the address generation index (bits 0-15), one word so a reader gets a consistent pair. Fixed-size (slot ids are
 // 20 bits), unlike tslots, which moves when it grows.
 static uint64_t *sinfo;
-static uint32_t reg_serial;
+static uint64_t reg_serial;
 static uint64_t n_same_regs;   // vk_texture_register calls that changed nothing (vk_texture_same_regs)
 
 static uint32_t agen_idx(uint64_t addr) { return (uint32_t)(addr * 0x9E3779B97F4A7C15ull >> 48); }
@@ -563,6 +567,11 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
             return NULL;
         }
     }
+    if (e->alloc) {
+        VmaAllocationInfo vai;
+        vmaGetAllocationInfo(c->vma, e->alloc, &vai);
+        e->alloc_bytes = vai.size;
+    }
     VkTexImage *p = &e->pub;
     p->image = img;
     p->format = f.vk;
@@ -643,6 +652,8 @@ static void rel_append(Tex *e) {
     if (rel_tail) rel_tail->rel_next = e;
     else rel_head = e;
     rel_tail = e;
+    e->rel_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    rel_bytes += e->alloc_bytes;
 }
 
 static void rel_unlink(Tex *e) {
@@ -651,6 +662,8 @@ static void rel_unlink(Tex *e) {
     if (e->rel_next) e->rel_next->rel_prev = e->rel_prev;
     else rel_tail = e->rel_prev;
     e->rel_prev = e->rel_next = NULL;
+    if (rel_bytes >= e->alloc_bytes) rel_bytes -= e->alloc_bytes;
+    else rel_bytes = 0;
 }
 
 static void destroy_tex(Tex *e) {
@@ -679,16 +692,28 @@ static void destroy_tex(Tex *e) {
 // Dropping all of them at once when the count passed 4096 destroyed thousands of images in one frame: 333-422 ms
 // frames every 40-50 s on a GTX 1050 Ti, then the textures still in use were created and uploaded again.
 #define RELEASED_MAX 2048
+#define RELEASED_MAX_BYTES (768ull << 20)
 static void sweep_released(void) {
     while (nreleased > RELEASED_MAX && rel_head) destroy_tex(rel_head);
+    if (rel_bytes > RELEASED_MAX_BYTES) {
+        uint64_t cur_fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        int dropped = 0;
+        for (Tex *e = rel_head, *next; e && rel_bytes > RELEASED_MAX_BYTES && dropped < 16; e = next) {
+            next = e->rel_next;
+            int clean_cpu = e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty;
+            int aged = cur_fr > e->rel_frame + 180;
+            if (!clean_cpu && !aged) continue;
+            destroy_tex(e);
+            dropped++;
+        }
+    }
 }
 
 // NX2NAVI_TEX_VRAM_PRESSURE (percent of the device-local budget, default 90; 0 = off): above it, each submit drops up to
 // PRESSURE_STEP of the oldest released entries, so a 4 GiB card does not keep RELEASED_MAX released images (each ASTC
-// one decoded to RGBA8) while the heap spills into system memory. A few per submit, for the reason above. Only entries
-// that come back intact are dropped: mirrored ones the GPU never wrote, re-uploaded from their storage. A render target
-// lives only in its image; dropping it brought the texture back empty (black flashes in a Depths boss fight, ~170
-// "left uninitialised" aliases a minute).
+// one decoded to RGBA8) while the heap spills into system memory. A few per submit, for the reason above. Clean mirrored
+// entries come back from storage; non-mirrored or GPU-owned entries are kept while active across frames (temporal ping-pong)
+// and dropped once untouched in the released list for >120 frames (~4 s).
 #define PRESSURE_STEP 32
 static int vram_pressure = -1;
 static uint64_t n_pressure_drops;
@@ -704,10 +729,13 @@ static void sweep_pressure(void) {   // tex_lock held
     uint64_t used, budget;
     int exact;
     if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
+    uint64_t cur_fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     int dropped = 0;
     for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP; e = next) {
         next = e->rel_next;
-        if (!e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty) continue;
+        int clean_cpu = e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty;
+        int aged = cur_fr > e->rel_frame + 120;
+        if (!clean_cpu && !aged) continue;
         destroy_tex(e);
         dropped++, n_pressure_drops++;
     }
@@ -1070,7 +1098,7 @@ static volatile int32_t n_kept;
 // slots used in turn, and the CPU reads them a frame later. One slot's rect target shares its page with data the CPU
 // writes every frame: without the copy its renders were never written back, the game read a zero rect every other
 // frame and the target's name label blinked. NX2NAVI_WB_EXACT=0 restores the page-only decision.
-static int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now) {
+static int storage_rewritten(const Tex *e, uint64_t since, uint64_t *now) {
     uint64_t lo = (e->pub.addr + 0xfff) & ~0xfffull, hi = (e->pub.addr + e->t.L.size) & ~0xfffull;
     if (hi <= lo) lo = e->pub.addr, hi = e->pub.addr + e->t.L.size;
     int ch = vk_mem_changed(lo, hi - lo, since, now);
@@ -1107,8 +1135,9 @@ static void tex_snapshot_levels(Tex *e, uint32_t force_mask) {
 
 // A copy destination's levels whose guest storage bytes changed since the level was uploaded or GPU-copied.
 // Per-level byte hashes catch sub-page mip tails (64x64..1x1) and unaligned 4 KiB mips while ignoring neighbour page writes.
-static uint32_t changed_levels(const Tex *e, uint32_t since) {
-    uint32_t mask = 0, levels = e->pub.levels < 32 ? e->pub.levels : 32, tmp;
+static uint32_t changed_levels(const Tex *e, uint64_t since) {
+    uint32_t mask = 0, levels = e->pub.levels < 32 ? e->pub.levels : 32;
+    uint64_t tmp;
     for (uint32_t lv = 0; lv < levels; lv++) {
         uint64_t a, b, h;
         if (!tex_level_span(e, lv, &a, &b)) continue;
@@ -1127,7 +1156,7 @@ static uint32_t changed_levels(const Tex *e, uint32_t since) {
 }
 
 // Re-upload of a copy destination: only the changed levels (none: nothing to do).
-static void upload_copy_dst(Tex *e, uint32_t since) {
+static void upload_copy_dst(Tex *e, uint64_t since) {
     static volatile int32_t n_part;
     uint32_t m = changed_levels(e, since);
     if (!m) return;
@@ -1148,7 +1177,7 @@ static void log_dropped(Tex *e) {
     static volatile int32_t n_drop;
     if (on < 0) on = rt_knob("LOG_DROPPED", "0");
     if (!on || !e->pub.mirrored || !e->pub.gpu_owned || e->rendered || e->drop_logged) return;
-    uint32_t now;
+    uint64_t now;
     if (vk_mem_changed(e->pub.addr, e->t.L.size, e->gpu_gen, &now) <= 0) return;
     e->drop_logged = 1;
     log_limited(&n_drop, "dropped CPU write: texture %#llx fmt %#x %ux%ux%u type %d, %u levels, %u layers, linear %d, "
@@ -1166,7 +1195,7 @@ static void make_fresh(Tex *e) {
         upload(e);
         return;
     }
-    uint32_t now, was = e->wgen;
+    uint64_t now, was = e->wgen;
     int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
     e->wgen = now;
     e->last_ch = ch;
@@ -1180,9 +1209,9 @@ static void make_fresh(Tex *e) {
 static void make_fresh_snap(Tex *e) {
     log_dropped(e);
     if (!e->pub.mirrored || e->pub.gpu_owned) return;
-    uint32_t now;
+    uint64_t now;
     n_checks++;
-    uint32_t was = e->wgen;
+    uint64_t was = e->wgen;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
     e->wgen = now;
     if (!e->uploaded) { upload(e); return; }
@@ -1218,7 +1247,7 @@ static int alias_compatible(const Tex *e, const Tex *src) {
 static int alias_has_gpu_content(const Tex *src) {
     if (!src->pub.gpu_owned) return 0;
     if (!src->pub.mirrored) return 1;
-    uint32_t now;
+    uint64_t now;
     return src->gpu_dirty && !storage_rewritten(src, src->gpu_gen, &now);
 }
 
@@ -1374,7 +1403,7 @@ static Tex *entry_of(const tex_t *t) {
     if (e->released) {
         e->released = 0, nreleased--, rel_unlink(e), n_site[2]++, tex_gen_bump(k.addr);
         if (e->pub.mirrored) {
-            uint32_t now = 0;
+            uint64_t now = 0;
             if (e->pub.gpu_owned && storage_rewritten(e, e->gpu_gen, &now) == 1) {
                 own_remove(e);
                 e->gpu_dirty = 0, e->pub.gpu_owned = 0, e->rendered = 0, e->storage_written = 0, e->drop_logged = 0;
@@ -1393,7 +1422,7 @@ static Tex *entry_of(const tex_t *t) {
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written) {
     lock();
     const Tex *e = (const Tex *)img;   // pub is the first member
-    uint32_t now;
+    uint64_t now;
     *uploads = e->n_up;
     *last_change = e->last_ch;
     *pages_written = e->pub.mirrored && e->uploaded ? vk_mem_changed(e->pub.addr, e->t.L.size, e->wgen, &now) : 0;
@@ -1635,8 +1664,10 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     s->used = 1;
     s->ce = NULL;
     slots_gen++;
-    if (!++reg_serial) reg_serial = 1;
-    __atomic_store_n(&sinfo[id], (uint64_t)reg_serial << 16 | agen_idx((uintptr_t)t->mem), __ATOMIC_RELEASE);
+    uint64_t rs = ++reg_serial;
+    s->reg_serial = rs;
+    uint32_t rs32 = (uint32_t)rs ? (uint32_t)rs : 1u;
+    __atomic_store_n(&sinfo[id], (uint64_t)rs32 << 16 | agen_idx((uintptr_t)t->mem), __ATOMIC_RELEASE);
     slot_rebucket(id, agen_idx((uintptr_t)t->mem));
     dirty_push((uint32_t)id);
     s->has_view = v != NULL;
@@ -1709,7 +1740,7 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         // registered again after the release is live and revives the entry.
         if (!e && any) e = any;
         else if (!e && !cpu_slot) e = own;
-        else if (!e && own && (uint32_t)(sinfo[s - tslots] >> 16) <= own->rel_serial) stale = 1;
+        else if (!e && own && s->reg_serial <= own->rel_serial) stale = 1;
     }
     if (!e && s->t.mem && !stale) {
         if (create_budget < 0) e = entry_of(&s->t);
@@ -1877,7 +1908,7 @@ static int audit_ok(const Tex *e) {
 static uint64_t audit_one(Tex *e) {
     static volatile int32_t n_log;
     const nvn_texdesc *d = &e->t.d;
-    uint32_t now;
+    uint64_t now;
     if (vk_mem_changed(e->pub.addr, e->t.L.size, e->wgen, &now) != 0) return 0;   // an upload is due
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     int linear = nvn_tex_is_linear(d), is3d = d->target == NVN_TEXTURE_TARGET_3D, one_d = e->pub.type == VK_IMAGE_TYPE_1D;
@@ -2410,7 +2441,7 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
     if (!hit) rt_fatal("vk: out of memory for a texture write-back");
     int n = owned_dirty(addr, size, hit), k = 0;   // owned[] cannot change while tex_lock is held
     for (int i = 0; i < n; i++) {
-        uint32_t now;
+        uint64_t now;
         if (storage_rewritten(hit[i], hit[i]->gpu_gen, &now) == 1) hit[i]->gpu_dirty = 0;
         else hit[k++] = hit[i];
     }
@@ -2483,7 +2514,7 @@ void vk_texture_write_back_small(uint64_t fence) {
     if (later) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
     int k = 0;
     for (int i = 0; i < n; i++) {
-        uint32_t now;
+        uint64_t now;
         if (storage_rewritten(hit[i], hit[i]->gpu_gen, &now) == 1) hit[i]->gpu_dirty = 0;
         else hit[k++] = hit[i];
     }
@@ -2513,7 +2544,12 @@ static VkCompareOp compare_op(uint32_t f) {
     }
 }
 
-static struct { int init, mirror_clamp_edge, minmax, border_no_format; float aniso; } sf;   // aniso: NX2NAVI_ANISO, 0 = the game's
+static struct { int init, mirror_clamp_edge, minmax, border_no_format; float aniso; unsigned cfg_seen; } sf;   // aniso: NX2NAVI_ANISO, 0 = the game's
+
+static float read_aniso_cfg(void) {
+    const char *an = cfg_value("NX2NAVI_ANISO");
+    return (an && strcmp(an, "game")) ? (float)atoi(an) : 0.0f;
+}
 
 static void sampler_features(VkCtx *c) {
     if (sf.init) return;
@@ -2525,9 +2561,9 @@ static void sampler_features(VkCtx *c) {
     sf.mirror_clamp_edge = f12.samplerMirrorClampToEdge;
     sf.minmax = f12.samplerFilterMinmax;
     sf.border_no_format = c->has_custom_border_color && cbf.customBorderColors && cbf.customBorderColorWithoutFormat;
-    const char *an = cfg_value("NX2NAVI_ANISO");
-    sf.aniso = strcmp(an, "game") ? (float)atoi(an) : 0;
-    rt_log("vk: anisotropic filtering: %s", sf.aniso > 1 ? an : "the game's");
+    sf.aniso = read_aniso_cfg();
+    sf.cfg_seen = cfg_version();
+    rt_log("vk: anisotropic filtering: %s", sf.aniso > 1 ? cfg_value("NX2NAVI_ANISO") : "the game's");
     sf.init = 1;
 }
 
@@ -2606,8 +2642,18 @@ static VkSampler make_sampler(VkCtx *c, const samp_par *d) {
         *tail = &rm;
     }
     VkSampler s;
+    uint32_t max_samp = c->props.limits.maxSamplerAllocationCount;
+    if (max_samp && samplers.n + 16 >= max_samp) {
+        static int warned;
+        if (!warned++) rt_log("vk: sampler cache reached %u (device limit %u): reusing fallback samplers", samplers.n, max_samp);
+        return VK_NULL_HANDLE;
+    }
     VkResult r = vkCreateSampler(c->device, &si, NULL, &s);
-    if (r != VK_SUCCESS) rt_fatal("vk: vkCreateSampler failed (%d)", (int)r);
+    if (r != VK_SUCCESS) {
+        static int warned;
+        if (!warned++) rt_log("vk: vkCreateSampler failed (%d): reusing fallback sampler", (int)r);
+        return VK_NULL_HANDLE;
+    }
     return s;
 }
 
@@ -2649,16 +2695,53 @@ void vk_sampler_dlss_bias(float b) {
     unlock();
 }
 
+static float q_samp_float(float v, float scale) {
+    if (!(v == v)) return 0.0f;
+    return roundf(v * scale) / scale + 0.0f;
+}
+
 // Caller holds the lock.
 static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
+    sampler_features(c);
+    unsigned cv = cfg_version();
+    if (cv != sf.cfg_seen) {
+        sf.cfg_seen = cv;
+        float na = read_aniso_cfg();
+        if (na != sf.aniso) {
+            sf.aniso = na;
+            for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = sslots[i].sc = VK_NULL_HANDLE;
+            samp_gen++;
+            rt_log("vk: anisotropic filtering -> %s (live)", sf.aniso > 1 ? cfg_value("NX2NAVI_ANISO") : "the game's");
+        }
+    }
     samp_par k;
     memset(&k, 0, sizeof k);
     k = *s;
     if (dlss_bias != 0 && dlss_biased(&k)) k.lod_bias += dlss_bias;   // part of the key: samplers live until shutdown
+    // Apply live NX2NAVI_ANISO override directly to the cache key so each level has a distinct cached VkSampler.
+    if (sf.aniso > k.aniso && !k.cmp_mode && k.magf == NVN_MAG_FILTER_LINEAR &&
+        (k.minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || k.minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR) &&
+        (k.ws == NVN_WRAP_MODE_REPEAT || k.ws == NVN_WRAP_MODE_MIRRORED_REPEAT) &&
+        (k.wt == NVN_WRAP_MODE_REPEAT || k.wt == NVN_WRAP_MODE_MIRRORED_REPEAT)) {
+        k.aniso = sf.aniso;
+    }
+    k.lod_snap = 0.0f;
+    k.lod_min = q_samp_float(k.lod_min < -1000.0f ? -1000.0f : k.lod_min, 256.0f);
+    k.lod_max = k.lod_max > 1000.0f ? 1001.0f : q_samp_float(k.lod_max, 256.0f);
+    k.lod_bias = q_samp_float(k.lod_bias, 256.0f);
+    k.aniso = k.aniso <= 1.0f ? 1.0f : q_samp_float(k.aniso, 16.0f);
+    int has_border = k.ws == NVN_WRAP_MODE_CLAMP_TO_BORDER || k.ws == NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER ||
+                     k.wt == NVN_WRAP_MODE_CLAMP_TO_BORDER || k.wt == NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER ||
+                     k.wr == NVN_WRAP_MODE_CLAMP_TO_BORDER || k.wr == NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER;
+    if (!has_border) memset(k.border, 0, sizeof k.border);
     VkSampler v = (VkSampler)nvn_hm_get(&samplers, &k);
     if (!v) {
         v = make_sampler(c, &k);
-        nvn_hm_put(&samplers, &k, (void *)v);
+        if (v) nvn_hm_put(&samplers, &k, (void *)v);
+        else if (samplers.n) {
+            for (uint32_t i = 0; i < samplers.cap; i++)
+                if (samplers.vals[i]) { v = (VkSampler)samplers.vals[i]; break; }
+        }
     }
     return v;
 }
@@ -2783,7 +2866,7 @@ void vk_texture_shutdown(void) {
     by_addr = (nvn_hmap){.klen = 8};
     samplers = (nvn_hmap){.klen = sizeof(samp_par)};
     free(tslots), free(sslots);
-    tslots = NULL, sslots = NULL, ntslots = nsslots = 0, nreleased = 0;
+    tslots = NULL, sslots = NULL, ntslots = nsslots = 0, nreleased = 0, rel_bytes = 0;
     rel_head = rel_tail = NULL;
     if (sinfo) memset(sinfo, 0, sizeof *sinfo << 20);   // no slot is registered: tokens 0
     unlock();

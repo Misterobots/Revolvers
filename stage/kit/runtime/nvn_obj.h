@@ -143,7 +143,13 @@ typedef struct { int32_t value; } p_flag;   // NX2NAVI: single boolean render st
 typedef struct { int32_t mode; int32_t pad; uint64_t addr; } p_render_cond;   // NX2NAVI: SetRenderEnableConditional: mode 0 = render if the two NVNcounterData.counter values at addr / addr+16 are equal, 1 = if not equal
 typedef struct { int32_t enable; uint32_t index; } p_prim_restart;   // SetPrimitiveRestart: indexed strips restart at index
 typedef struct { float n, f; } p_depth_range;
-typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;
+typedef struct {
+    const prog_t *prog;
+    int32_t stages;
+    uint32_t has_snap, snap_n;
+    uint64_t snap_serial;
+    NVNshaderData snap_sd[6];
+} p_bind_program;
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } p_bind_state;      // kind: 0 blend 1 color 2 chmask 3 ms 4 poly 5 ds 6 point size (float)
 typedef struct { int32_t first, n; uint32_t st[32]; } p_bind_vattr;   // 32 on NVN2 (16 on NVN)
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;

@@ -346,6 +346,47 @@ bool opt_choice_list_text(const char *key, const char *label, const char *const 
     return true;
 }
 
+bool opt_toggle_cfg_text(const char *key, const char *label, const char *desc, bool inverted) {
+    const CfgMeta *m = cfg_meta(key);
+    bool on = cfg_bool(key) != 0, def = m && !strcmp(m->def, "1");
+    if (inverted) on = !on, def = !def;
+    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), on == def, true, nullptr};
+    int s = row_text(key, label, desc, v, false);
+    if (!s) return false;
+    bool next = s == 2 ? !on : s > 0;
+    if (next == on) return false;
+    apply(key, (next != inverted) ? "1" : "0");
+    return true;
+}
+
+bool opt_button_text(const char *id, const char *label, const char *desc, const char *value) {
+    RowView v = {value ? value : "", false, false, nullptr};
+    return row_text(id, label, desc, v, true) == 2;
+}
+
+bool opt_slider_text(const char *key, const char *label, float lo, float hi, const char *desc, float step,
+                     const char *fmt, const char *note, const char *fallback) {
+    const CfgMeta *m = cfg_meta(key);
+    const char *src = fallback && !cfg_is_set(key) ? fallback : key;
+    if (fallback && m && !m->def[0]) m = cfg_meta(fallback);
+    double v = cfg_double(src), def = m && m->def[0] ? strtod(m->def, NULL) : lo;
+    char shown[48];
+    snprintf(shown, sizeof shown, fmt, v);
+    RowView rv = {shown, fabs(v - def) < step * 0.01, true, note};
+    int s = row_text(key, label, desc, rv, false);
+    if (!s) return false;
+    int steps = g_held && (hi - lo) > 40 * step ? 10 : 1;
+    double n = round(v / step) * step + (s == 2 ? step : s * step * steps);
+    if (s == 2 && n > hi + step * 0.01) n = lo;
+    n = n < lo ? lo : n > hi ? hi : n;
+    if (fabs(n - v) < step * 0.01) return false;
+    char out[32];
+    if (step >= 1) snprintf(out, sizeof out, "%d", (int)lround(n));
+    else snprintf(out, sizeof out, "%g", round(n / step) * step);
+    apply(key, fallback && fabs(n - cfg_double(fallback)) < step * 0.01 ? "" : out);
+    return true;
+}
+
 bool opt_choice_list(const char *key, UiTextId label, const char *const *values, const char *const *names, int n,
                      UiTextId desc, int cur, const char *note) {
     return opt_choice_list_text(key, menu_text(label), values, names, n, menu_text(desc), cur, note);

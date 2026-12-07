@@ -89,11 +89,17 @@ typedef struct VkExec {
     VkPipeState pipe;
 
     // ---- vk_exec_draw.c slots (draws, binds, dispatch): left empty by vk_exec.c
-    const prog_t *prog;                  // OP_BIND_PROGRAM
+    const prog_t *prog;                  // active graphics program (&synth_gfx_prog when any graphics stage is bound)
     int32_t prog_stages;
-    const prog_t *cs_prog;               // the compute stage's program (bind_program_stages), used by dispatches
+    const prog_t *cs_prog;               // active compute program (&synth_cs_prog when compute stage is bound)
     NVNshaderData stage_sd[8];           // per NVN stage: the shader the latest bind covering it supplied (data 0: none)
-    const prog_t *stage_prog[8];         // ... and the program it came from
+    uint32_t stage_len[8];               // per NVN stage: code+c1 byte length from control section
+    uint64_t stage_serial[8];            // per NVN stage: guest NVNprogram serial it came from (0: none)
+    uint64_t stage_hash[8];              // per NVN stage: 64-bit content hash over (stage, ctl, code+c1) (0: uncomputed)
+    prog_t synth_gfx_prog;               // lazily populated graphics program view (eliminates global combo[] table)
+    prog_t synth_cs_prog;                // compute program view
+    uint64_t gfx_combo_seq;              // monotonic serial for synth_gfx_prog changes
+    int gfx_prog_dirty;                  // 1 when a graphics stage changed since synth_gfx_prog was synced
     NVNbufferRange vbuf[16];             // OP_BIND_VBUF
     p_bind_buf ubo[8][18], ssbo[8][16];  // OP_BIND_UBO / OP_BIND_SSBO per NVN stage (6 task, 7 mesh) and index
     uint8_t cs_push[1024];                             // OP_PUSH_CC: NVN2 compute push constants (c0 from 0x10)
@@ -121,8 +127,9 @@ typedef struct VkExec {
     uint32_t fb_dirty;                   // attachments of the open pass written by a draw or clear since the pass began
                                          // or the last in-pass barrier
     const void *fb_fs;                   // feedback_scan's memo: fragment shader, texture bind serial, pass serial
-    uint32_t fb_serial, fb_pass, fb_sampled;
-    uint32_t tex_serial, pass_serial;    // bumped by every texture or image bind and pass begin
+    uint32_t fb_sampled;
+    uint64_t fb_serial, fb_pass;
+    uint64_t tex_serial, pass_serial;    // bumped by every texture or image bind and pass begin
 } VkExec;
 
 // Begins dynamic rendering with the current targets unless a pass is open (a full memory barrier precedes it). Call

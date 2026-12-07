@@ -59,11 +59,16 @@ def open_path(path):
         subprocess.Popen(['xdg-open', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def start_game(exe):
+def start_game(exe, args=(), env=None):
     """Start the game from its own folder; returns the process to watch."""
     exe = Path(exe)
     flags = {'creationflags': CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
-    return subprocess.Popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    proc_env = None
+    if env:
+        proc_env = os.environ.copy()
+        proc_env.update({str(k): str(v) for k, v in env.items()})
+    return subprocess.Popen([str(exe), *args], cwd=str(exe.parent), env=proc_env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, close_fds=True, **flags)
 
 

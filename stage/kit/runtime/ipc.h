@@ -51,7 +51,7 @@ struct IpcSession {
     int32_t refs;
     int is_domain;                         // ConvertCurrentObjectToDomain ran: requests carry a domain header
     IpcSession *root;                      // the domain session every object id belongs to (objects share it)
-    IpcSession *objects[32];               // object 1 is this session, then what the service handed out
+    IpcSession *objects[256];              // object 1 is this session, then what the service handed out
     int nobjects;
     uint32_t event;                        // readable event handed to the client (applet state changes)
 };

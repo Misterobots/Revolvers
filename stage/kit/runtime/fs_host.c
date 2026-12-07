@@ -35,9 +35,9 @@
 enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SAVE_RO };   // M_SAVE: the working copy; M_SAVE_RO: the committed save
 
 typedef struct { int kind; char name[32]; char root[1024]; } Mount;
-typedef struct { PlatFile *h; int mode, save; } File;   // h NULL = free; save: on a save-data mount
+typedef struct { PlatFile *h; int mode, save; char mount[32]; } File;   // h NULL = free; save: on a save-data mount
 typedef struct { char *name; int kind; uint64_t size; } Listed;
-typedef struct { Listed *e; int n, next, mode, used; } Dir;   // the directory's entries at open; used 0 = free
+typedef struct { Listed *e; int n, next, mode, used; char mount[32]; } Dir;   // the directory's entries at open; used 0 = free
 
 static Mount mounts[NMOUNTS];
 static File files[NFILES];
@@ -833,6 +833,17 @@ static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, i
 
 static void close_cache_list(uint64_t h) { free((void *)(uintptr_t)h); }
 
+static void extract_mount_name(const char *path, char out[32]) {
+    out[0] = 0;
+    if (!path) return;
+    const char *colon = strchr(path, ':');
+    if (!colon) return;
+    size_t n = (size_t)(colon - path);
+    if (n >= 32) n = 31;
+    memcpy(out, path, n);
+    out[n] = 0;
+}
+
 static void unmount(const char *name) {
     save_wait_commit();   // else the working copy could go before a Commit queued just now has copied it
     plat_mutex_lock(&tx_lock);
@@ -841,7 +852,25 @@ static void unmount(const char *name) {
         if (name && mounts[i].kind && !strcmp(mounts[i].name, name)) {
             int save = mounts[i].kind == M_SAVE;
             mounts[i].kind = M_FREE;
+            PlatFile *fclose[NFILES];
+            int nfc = 0, nsw = 0;
+            Dir dclose[NDIRS];
+            int ndc = 0;
+            for (int k = 0; k < NFILES; k++)
+                if (files[k].h && !strcmp(files[k].mount, name)) {
+                    fclose[nfc++] = files[k].h;
+                    if (files[k].save) nsw++;
+                    files[k] = (File){0};
+                }
+            for (int k = 0; k < NDIRS; k++)
+                if (dirs[k].used && !strcmp(dirs[k].mount, name)) {
+                    dclose[ndc++] = dirs[k];
+                    dirs[k] = (Dir){0};
+                }
             plat_mutex_unlock(&lock);
+            for (int k = 0; k < nfc; k++) plat_file_close(fclose[k]);
+            for (int k = 0; k < nsw; k++) plat_dec32(&save_writers);
+            for (int k = 0; k < ndc; k++) listing_free(dclose[k].e, dclose[k].n);
             if (save && !--save_mounts) work_discard();
             plat_mutex_unlock(&tx_lock);
             rt_log("fs unmount %s", name);
@@ -908,7 +937,8 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
     plat_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++)
         if (!files[i].h) {
-            files[i] = (File){f, mode, save_writer};
+            files[i] = (File){f, mode, save_writer, ""};
+            extract_mount_name(path, files[i].mount);
             *out = FILE_BASE + (uint64_t)i;
             plat_mutex_unlock(&lock);
             if (save_writer) {
@@ -1100,7 +1130,8 @@ static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
     plat_mutex_lock(&lock);
     for (int i = 0; i < NDIRS; i++)
         if (!dirs[i].used) {
-            dirs[i] = (Dir){l.e, l.n, 0, mode, 1};
+            dirs[i] = (Dir){l.e, l.n, 0, mode, 1, ""};
+            extract_mount_name(path, dirs[i].mount);
             *out = DIR_BASE + (uint64_t)i;
             plat_mutex_unlock(&lock);
             return 0;
@@ -1111,8 +1142,12 @@ static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
 
 static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, int64_t max) {
     if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !count || max < 0 || (!out && max)) return FS_R_INVALID_ARGUMENT;
+    plat_mutex_lock(&lock);
     Dir *d = &dirs[h - DIR_BASE];
-    if (!d->used) return FS_R_INVALID_ARGUMENT;
+    if (!d->used) {
+        plat_mutex_unlock(&lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
     int64_t n = 0;
     while (n < max && d->next < d->n) {
         const Listed *e = &d->e[d->next++];
@@ -1126,6 +1161,7 @@ static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
         out[n].size = is_dir ? 0 : (int64_t)e->size;
         n++;
     }
+    plat_mutex_unlock(&lock);
     *count = n;
     return 0;
 }
@@ -1133,11 +1169,16 @@ static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
 // Result GetDirectoryEntryCount(int64_t *out, DirectoryHandle h): the entries ReadDirectory would still return
 static uint32_t directory_entry_count(int64_t *count, uint64_t h) {
     if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !count) return FS_R_INVALID_ARGUMENT;
+    plat_mutex_lock_shared(&lock);
     Dir *d = &dirs[h - DIR_BASE];
-    if (!d->used) return FS_R_INVALID_ARGUMENT;
+    if (!d->used) {
+        plat_mutex_unlock_shared(&lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
     int64_t n = 0;
     for (int i = d->next; i < d->n; i++)
         if (strlen(d->e[i].name) < 769 && (d->mode & (d->e[i].kind == PLAT_FS_DIR ? 1 : 2))) n++;
+    plat_mutex_unlock_shared(&lock);
     *count = n;
     return 0;
 }

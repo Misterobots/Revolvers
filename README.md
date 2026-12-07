@@ -17,8 +17,11 @@ A clean, **build-from-dump** Windows installer and build kit for running **Orbit
 
 ### In-Game Menu & Controls
 - **Open Menu:** `Esc` or `F1` on keyboard, or **Guide/Home** / **`Back+Start` (`Minus+Plus`)** on any connected controller.
-- **Controls tab:** Assign Player 1 and Player 2 independently (`Auto`, `Gamepad 1`, `Gamepad 2`, `Keyboard`, or `Off` for P2).
-- **Screen tab:** Supports Bilinear & AMD FSR 1 upscaling, FPS limit (`30` / `60` / `Unlimited`), and Presentation / VSync modes.
+- **Screen tab:** Borderless Fullscreen / Windowed, live multi-monitor selector, Window Resolution (16:9 / 16:10 / 21:9 / 32:9), Presentation / VSync (`Mailbox` / `FIFO` / `Immediate`), FPS Limit (`30`–`240` / `Monitor Rate` / `Unlimited`), UE5 Render Resolution / 3D Scale / Scalability / Motion Blur / DoF / Bloom, AMD FSR 1 & Sharpness, live Anisotropic Filtering (`2x`–`16x`), HDR10 + Nits, and live SDR Color Calibration.
+- **Game & Sound tabs:** Live Split-screen Side Swap (Maki / Omura), Game Language, Docked / Handheld mode, Master Volume, live Audio Output Device switching, Mute When Unfocused, Speaker Channels, and Menu UI Sounds.
+- **Controls tab:** Assign Player 1 and Player 2 independently (`Auto`, `Gamepad 1`, `Gamepad 2`, `Keyboard`, or `Off` for P2), P1 + P2 vibration & impulse triggers, live Right-Stick & Mouse X/Y sensitivity and inversion, Trigger Deadzone, Walk Key, and full Key/Mouse/Gamepad remapping.
+- **System tab:** Menu Language, Discord Rich Presence, **30s Benchmark Mode** (Avg / 1% Low / 0.1% Low FPS -> `benchmark-report.json`), Diagnostic Report (`F8`), and Reset All Settings.
+- **Universal Launcher & Research Notes:** The bundled launcher includes Shader Cache Verification, Hardware Auto-Performance Tuning, Game Settings, and Benchmark Mode. See [docs/RESEARCH-FINDINGS.md](docs/RESEARCH-FINDINGS.md) for Switch 2 / UE5 / NVN2 engineering findings.
 - **Saves & Settings:** Stored locally in `profile/` and `nx2navi.ini` inside your install folder (preserved automatically on reinstall or uninstall).
 
 ---

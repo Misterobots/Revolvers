@@ -25,7 +25,7 @@ import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog
 
-from .. import NAME, build, feed, gamefiles, jobs, versions, winsys
+from .. import NAME, build, feed, game_cfg, gamefiles, jobs, versions, winsys
 from ..context import Context
 from . import art
 
@@ -564,7 +564,8 @@ class App:
         gd = self.settings.get('game_dir')
         built = build.built_version(gd)
         mine = versions.display(self.layout.version)
-        play_value = 'Ocarina of Time'
+        title = game_cfg.game_title(gd) if gd else 'NX2navi Game'
+        play_value = title
         if self.release and jobs.update_available(self.ctx, self.release):
             nv = versions.display(self.release.version)
             upd = Row('value', 'Updates', f'Version {nv}', 'orange_arrow', big=True, icon='refresh', badge=True,
@@ -585,24 +586,42 @@ class App:
             upd = Row('value', 'Updates', f'Version {mine}', 'normal', big=True, icon='refresh',
                       on=lambda: self.check_now(force=True),
                       desc=(f'You have NX2navi {mine}. Select this row to look for a new version.',))
+        sh = game_cfg.check_shaders(gd) if gd else {'summary': 'No game folder', 'style': 'dim', 'ready': False}
+        bench = game_cfg.read_benchmark_report(gd) if gd else None
+        bench_val = f'{bench["avg_fps"]:.0f} FPS avg ({bench["low_1pct_fps"]:.0f} 1% low)' if bench else 'Run 30s test'
+        bench_desc = (
+            f'Last benchmark: {bench["avg_fps"]:.1f} FPS avg, {bench["low_1pct_fps"]:.1f} 1% low, '
+            f'{bench["low_01pct_fps"]:.1f} 0.1% low ({bench.get("ue_quality", "game")} / {bench.get("window", "")}).',
+            game_cfg.benchmark_recommendation(bench),
+            'Select this row to launch Benchmark Mode and measure your current settings.',
+        ) if bench else (
+            'Launch the game in Benchmark Mode (30s frametime capture + Full Telemetry overlay). '
+            'Saves Avg FPS, 1% Low, and 0.1% Low to benchmark-report.json and recommends tuning.',
+        )
         rebuild_value = f'Built with {versions.display(built)}' if built else 'Not built'
         rebuild_style = 'normal' if versions.display(built) == mine else 'salmon'
-        play_desc = ('Start Ocarina of Time. The launcher steps aside while you play and comes back when you quit.',)
+        play_desc = (f'Start {title}. The launcher steps aside while you play and comes back when you quit.',)
         if built and versions.display(built) != mine:
             play_desc += (f'The game was built with {versions.display(built)}. Rebuild the Game brings it to {mine}.',)
         if self.message:
             play_desc = (self.message,) + play_desc
         return [
             Row('value', 'Play', play_value, big=True, icon='play', on=self.play, desc=play_desc),
-            upd,
+            Row('value', 'Game Settings', 'Graphics, Auto-Tune & Controls', 'arrow', big=True,
+                on=lambda: self.show('game_settings'),
+                desc=('Configure Display, Graphics, Audio, Auto-Performance Settings, Shader Cache, and Controls '
+                      'in nx2navi.ini before launching.',)),
+            Row('value', 'Shader Cache', sh['summary'], sh['style'], check=sh['ready'], on=self.check_shaders_now,
+                desc=('Checks shader-cache, shader-prepared.bin, pipeline-cache.bin, and translator ID compatibility. '
+                      'Select to re-check or clear a stale Vulkan pipeline cache.',)),
+            Row('value', 'Benchmark Mode', bench_val, 'normal' if bench else 'dim', on=self.play_benchmark,
+                desc=bench_desc),
             Row('divider'),
-            Row('value', 'Game Folder', gd, on=lambda: self.open(gd),
-                desc=('Open the game folder. Your saves are in its profile folder, the game\'s settings in '
-                      'nx2navi.ini and its logs in logs.',)),
+            upd,
             Row('value', 'Rebuild the Game', rebuild_value, rebuild_style, on=self.start_rebuild,
                 desc=('Build the game again from the files of the last build. Only what changed is compiled. Use it '
                       'after changing build tools, or if the game stopped starting.',)),
-            Row('value', 'Settings', '', 'arrow', on=lambda: self.show('settings'),
+            Row('value', 'Launcher Settings', '', 'arrow', on=lambda: self.show('settings'),
                 desc=('Updates, the game folder, the logs and uninstalling.',)),
         ]
 
@@ -649,25 +668,121 @@ class App:
         if self.screen == 'home':
             self.show('home', self.focus)
 
-    def play(self):
+    def _launch_game(self, extra_env=None):
         gd = self.settings.get('game_dir')
-        exe = Path(gd) / 'ocarina.exe'
-        if not exe.is_file():
+        exe, args, env = game_cfg.find_game_exe(gd) if gd else (None, [], {})
+        if not exe or not exe.is_file():
             self.message = 'The game is not built yet.'
             self.render()
             return
         if self.game_proc and self.game_proc.poll() is None:
             return
+        if extra_env:
+            env.update(extra_env)
         try:
-            self.game_proc = winsys.start_game(exe)
+            self.game_proc = winsys.start_game(exe, args=args, env=env)
         except OSError as e:
             self.message = f'The game could not start: {e}'
             self.render()
             return
-        self.ctx.log(f'play: {exe}')
+        self.ctx.log(f'play: {exe} {" ".join(args)}')
         if self.settings.get('hide_while_playing'):
             self.root.withdraw()
         self.root.after(1000, self.watch_game)
+
+    def play(self):
+        self._launch_game()
+
+    def play_benchmark(self):
+        self.message = 'Starting Benchmark Mode (30s frametime capture)...'
+        self._launch_game({'NX2NAVI_BENCHMARK': '1', 'NX2NAVI_PERF_OVERLAY': 'full'})
+
+    def check_shaders_now(self):
+        gd = self.settings.get('game_dir')
+        if not gd:
+            return
+        sh = game_cfg.check_shaders(gd)
+        if sh['stale']:
+            n = game_cfg.clear_pipeline_cache(gd)
+            self.message = f'Cleared {n} stale pipeline cache file(s). Ready to launch.'
+        else:
+            self.message = f'Shader check: {sh["summary"]}.'
+        self.show(self.screen, self.focus)
+
+    def apply_auto_perf(self):
+        gd = self.settings.get('game_dir')
+        if not gd:
+            return
+        hw = game_cfg.detect_hardware()
+        tier, cfg = game_cfg.auto_performance_profile(hw)
+        ini = game_cfg.Nx2Ini(Path(gd) / 'nx2navi.ini')
+        ini.save(cfg)
+        self.message = (f'Applied {tier} for {hw["gpu_name"]} ({hw["vram_gb"]:.0f} GB VRAM, '
+                        f'{hw["cpu_cores"]} cores, {hw["mon_w"]}x{hw["mon_h"]}).')
+        self.show('game_settings', self.focus)
+
+    def _ini_cycle(self, key, options, default):
+        gd = self.settings.get('game_dir')
+        ini = game_cfg.Nx2Ini(Path(gd) / 'nx2navi.ini')
+        cur = ini.get(key, default)
+        vals = [v for v, _ in options]
+        idx = vals.index(cur) if cur in vals else 0
+
+        def step(d):
+            nv = vals[(idx + d) % len(vals)]
+            ini.save({key: nv})
+            self.show('game_settings', self.focus)
+
+        return options[idx][1], lambda: step(1), lambda: step(-1), lambda: step(1)
+
+    def rows_game_settings(self):
+        gd = self.settings.get('game_dir')
+        hw = game_cfg.detect_hardware()
+        tier, _ = game_cfg.auto_performance_profile(hw)
+        specs = f'{hw["gpu_name"]} · {hw["vram_gb"]:.0f} GB VRAM · {hw["cpu_cores"]} cores · {hw["ram_gb"]:.0f} GB RAM · {hw["mon_w"]}x{hw["mon_h"]}'
+
+        def choice_row(label, key, options, default, desc):
+            val, on, left, right = self._ini_cycle(key, options, default)
+            return Row('value', label, val, 'normal', on=on, left=left, right=right, desc=(desc,))
+
+        return [
+            Row('value', 'Auto-Detect Performance', f'Apply {tier}', 'orange_arrow', big=True, on=self.apply_auto_perf,
+                desc=(f'Detected: {specs}.',
+                      f'Applies the recommended {tier} display, resolution, scalability, and upscaling profile to nx2navi.ini.')),
+            Row('divider'),
+            choice_row('Display Mode', 'fullscreen', [('1', 'Borderless Fullscreen'), ('0', 'Windowed')], '1',
+                       'Borderless Fullscreen fills your monitor cleanly with instant Alt-Tab.'),
+            choice_row('Frame Rate Limit', 'fps_limit',
+                       [('30', '30 FPS'), ('60', '60 FPS'), ('90', '90 FPS'), ('120', '120 FPS'),
+                        ('144', '144 FPS'), ('display', 'Monitor Rate'), ('unlimited', 'Unlimited')], '60',
+                       'Target frame rate cap. Applies live in-game.'),
+            choice_row('Presentation / VSync', 'vk_present',
+                       [('mailbox', 'Triple-Buffered (Mailbox)'), ('fifo', 'VSync (FIFO)'), ('immediate', 'Uncapped (Immediate)')],
+                       'mailbox', 'Swapchain present mode. Mailbox prevents tearing with minimal latency.'),
+            choice_row('Internal Resolution', 'ue_res',
+                       [('game', 'Game Default'), ('720p', '720p'), ('1080p', '1080p'),
+                        ('1440p', '1440p'), ('2160p', '4K (2160p)'), ('window', 'Native Monitor')], 'game',
+                       'Unreal Engine internal render resolution (-ResX/-ResY).'),
+            choice_row('Graphics Quality', 'ue_quality',
+                       [('game', 'Game Default'), ('low', 'Low'), ('medium', 'Medium'),
+                        ('high', 'High'), ('epic', 'Epic'), ('cinematic', 'Cinematic')], 'game',
+                       'Overall Unreal Engine scalability preset (shadows, textures, GI, post-processing).'),
+            choice_row('Upscaler', 'upscaler', [('fsr', 'AMD FSR 1'), ('bilinear', 'Bilinear')], 'fsr',
+                       'Spatial upscaler and RCAS sharpening pass.'),
+            choice_row('Anisotropic Filtering', 'aniso',
+                       [('game', 'Game Default'), ('2', '2x'), ('4', '4x'), ('8', '8x'), ('16', '16x')], 'game',
+                       'Sharpens tiled ground and wall textures at shallow viewing angles (live).'),
+            choice_row('HDR Output', 'hdr', [('0', 'Off'), ('1', 'Enhanced HDR10'), ('native', 'Native HDR10')], '0',
+                       'Enable 10-bit HDR10 output on HDR-capable displays.'),
+            choice_row('Mute When Unfocused', 'mute_unfocused', [('0', 'Off'), ('1', 'On')], '0',
+                       'Automatically mute audio when Alt-Tabbed away without stalling audio clocks.'),
+            choice_row('Performance Overlay', 'perf_overlay', [('off', 'Off'), ('fps', 'FPS'), ('full', 'Full Telemetry')], 'off',
+                       'Show live FPS or full GPU/CPU/frametime telemetry (also toggled with F10).'),
+            Row('divider'),
+            Row('value', 'Run Benchmark Mode', '30s Test', 'normal', on=self.play_benchmark,
+                desc=('Launches the game with Benchmark Mode and Full Telemetry enabled to test these settings.',)),
+            Row('action', 'Back', on=lambda: self.show('home'), height=40, desc=('Back to the main screen.',)),
+        ]
 
     def watch_game(self):
         if self.game_proc and self.game_proc.poll() is None:

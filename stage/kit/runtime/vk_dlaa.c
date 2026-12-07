@@ -1474,19 +1474,7 @@ static const uint64_t FXAA_FS[] = {0xf450003ebeb3dc52ull, 0x0a12f4bc2a9a4fbeull,
                                    0xaad42238801d31d8ull};
 
 static uint64_t spirv_hash(const GfxShader *s) {
-    static struct { const GfxShader *s; uint64_t h; } tab[8192];
-    uintptr_t k = ((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull;
-    for (uint32_t i = 0, j = (uint32_t)(k >> 51); i < 8192; i++, j = (j + 1) & 8191) {
-        if (tab[j].s == s) return tab[j].h;
-        if (!tab[j].s) {
-            uint64_t words = 0, h = 0xcbf29ce484222325ull;
-            const uint8_t *b = (const uint8_t *)gfx_shader_spirv(s, &words);
-            for (uint64_t n = 0; b && n < words * 4; n++) h = (h ^ b[n]) * 0x100000001b3ull;
-            tab[j].s = s, tab[j].h = h;
-            return h;
-        }
-    }
-    return 0;   // table full: no skip
+    return gfx_shader_spirv_hash(s);
 }
 
 int vk_dlaa_skip_draw(VkExec *ex, const GfxShader *fs) {

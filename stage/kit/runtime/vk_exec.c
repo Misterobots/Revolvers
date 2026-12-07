@@ -148,9 +148,8 @@ static int view_format(const tex_t *t, const view_t *v, int blocks, VkFormat *ou
 // depth plane. It starts with the level's content, so a pass that writes part of a plane keeps the rest, and each pass
 // end copies the planes it drew into the level (a copy between a compressed and a size-compatible uncompressed format).
 typedef struct { VkImage bc, img; VmaAllocation alloc; VkFormat fmt; uint32_t level, w, h, d; } BcStandIn;
-#define BC_STANDINS 64   // one per level drawn: 6 volumes of up to 7 levels at the logo
-static BcStandIn bcs[BC_STANDINS];
-static int nbcs;
+static BcStandIn *bcs;
+static int nbcs, cap_bcs;
 static PlatMutex bcs_lock = PLAT_MUTEX_INIT;   // the replay adds and reads; destroy_tex (any thread) removes
 
 static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, uint32_t layers) {
@@ -177,7 +176,6 @@ static void memory_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAcce
 static int bc_standin(const VkTexImage *img, uint32_t level, VkFormat fmt, BcStandIn *out) {
     static int warned;
     plat_mutex_lock(&bcs_lock);
-    int full = nbcs == BC_STANDINS;
     for (int i = 0; i < nbcs; i++)
         if (bcs[i].bc == img->image && bcs[i].level == level && bcs[i].fmt == fmt) {
             *out = bcs[i];
@@ -185,10 +183,6 @@ static int bc_standin(const VkTexImage *img, uint32_t level, VkFormat fmt, BcSta
             return 1;
         }
     plat_mutex_unlock(&bcs_lock);
-    if (full) {
-        if (!warned++) rt_log("vk: more than %d 3D BC render targets: the others are left out", BC_STANDINS);
-        return 0;
-    }
     uint32_t lw = level_extent(img->width, level), lh = level_extent(img->height, level);
     BcStandIn s = {img->image, VK_NULL_HANDLE, NULL, fmt, level, (lw + 3) / 4, (lh + 3) / 4,
                    level_extent(img->depth, level)};
@@ -216,6 +210,16 @@ static int bc_standin(const VkTexImage *img, uint32_t level, VkFormat fmt, BcSta
                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     vk_upload_end();
     plat_mutex_lock(&bcs_lock);
+    if (nbcs == cap_bcs) {
+        int c = cap_bcs ? cap_bcs * 2 : 64;
+        BcStandIn *nb = realloc(bcs, (size_t)c * sizeof *nb);
+        if (!nb) {
+            plat_mutex_unlock(&bcs_lock);
+            vk_defer_image(s.img, s.alloc);
+            return 0;
+        }
+        bcs = nb, cap_bcs = c;
+    }
     bcs[nbcs++] = s;
     plat_mutex_unlock(&bcs_lock);
     rt_log("vk: 3D BC render target %ux%ux%u level %u drawn through a %ux%u x %u stand-in (format %d)", img->width,

@@ -369,7 +369,7 @@ static int test_import(pool_t *pool) {
     vmaDestroyBuffer(c->vma, sb, sa);
 
     // generations: written after `since` -> 1, then 0, explicit host write -> 1
-    uint32_t g0, g1, g2, g3;
+    uint64_t g0, g1, g2, g3;
     vk_mem_changed(a, pool->size, 0, &g0);
     m[0x8000] = 1;
     GCHECK(vk_mem_changed(a + 0x8000, 0x1000, g0, &g1) == 1, "a CPU write after a generation is not seen");
