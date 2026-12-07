@@ -108,7 +108,8 @@ jobs:
 
           Copy-Item "stage\recomplauncher.json" "$tmp\" -Force
           Copy-Item "stage\nx2navi.ini" "$tmp\" -Force
-          Copy-Item "stage\sidecars\*" "$tmp\" -Recurse -Force
+          robocopy "stage\sidecars" "$tmp\sidecars" /E | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy sidecars failed with exit code $LASTEXITCODE" }
 
           robocopy "stage\kit" "$tmp\kit" /E /XF *.bak* *.orig *.pyc *.o *.obj /XD __pycache__ | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }

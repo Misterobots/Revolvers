@@ -10,7 +10,7 @@ the launcher passes here through "prepare.env": the shader cache is keyed by the
 
 Usage: python recomplauncher_prepare.py --nup <file> --out <install> [--msys <ucrt64>]
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 # Share of the whole build each step takes (roughly by time).
@@ -75,12 +75,20 @@ def main():
     if code:
         return code
 
+    # Copy shader translator sidecars next to orbitals.exe (kept under sidecars/ in the release zip so
+    # launchers never auto-detect nxx_adapter.exe or dmsh_xlate.exe as the main game executable).
+    out = Path(a.out)
+    sidecars = out / 'sidecars'
+    if sidecars.is_dir():
+        for src in sidecars.iterdir():
+            if src.is_file():
+                shutil.copy2(src, out / src.name)
+
     # shaders: the build's make_game.py step skips UE5 games; the IoStore libraries are read here
     if (DATA / 'shader-answers.bin').is_file():
         print(f"progress {overall('shaders', 0):.3f} {LABELS['shaders']}", flush=True)
         sys.path.insert(0, str(Path(__file__).parent))
         import ue_shaders
-        out = Path(a.out)
         try:
             rc = ue_shaders.prepare(out, out / 'romfs', out / 'exefs', 'orbitals.exe', DATA / 'shader-answers.bin',
                                     DATA / 'pipeline-keys.bin', DATA / 'shader-inputs.bin',

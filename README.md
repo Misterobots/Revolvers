@@ -63,7 +63,7 @@ copy <build>\shader-answers.bin stage\kit\tools\data\orbitals\
 copy <build>\pipeline-keys.bin stage\kit\tools\data\orbitals\
 ```
 
-**Release zip** (`Orbitals-v<version>-Windows-x64.zip`): `recomplauncher.json`, `nx2navi.ini` and the contents of `sidecars/` at the top, and `kit/` without `*.bak*` files. Never include game files. Setup runs with the translator settings in the manifest's `prepare.env`, which must match `start.env`, because the shader cache is keyed by them.
+**Release zip** (`Orbitals-v<version>-Windows-x64.zip`): `recomplauncher.json` and `nx2navi.ini` at the top, `sidecars/` (copied beside `orbitals.exe` during `recomplauncher_prepare.py` so no launcher mistakes a sidecar `.exe` for the game), and `kit/` without `*.bak*` files. Never include game files. Setup runs with the translator settings in the manifest's `prepare.env`, which must match `start.env`, because the shader cache is keyed by them.
 
 ### Automated Releases
 
