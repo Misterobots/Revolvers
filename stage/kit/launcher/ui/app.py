@@ -605,12 +605,17 @@ class App:
             play_desc += (f'The game was built with {versions.display(built)}. Rebuild the Game brings it to {mine}.',)
         if self.message:
             play_desc = (self.message,) + play_desc
+        mods = game_cfg.list_mods(gd) if gd else []
+        mods_on = sum(1 for m in mods if m['enabled'])
+        mods_val = f'{mods_on}/{len(mods)} enabled' if mods else 'Open mods folder'
         return [
             Row('value', 'Play', play_value, big=True, icon='play', on=self.play, desc=play_desc),
             Row('value', 'Game Settings', 'Graphics, Auto-Tune & Controls', 'arrow', big=True,
                 on=lambda: self.show('game_settings'),
                 desc=('Configure Display, Graphics, Audio, Auto-Performance Settings, Shader Cache, and Controls '
                       'in nx2navi.ini before launching.',)),
+            Row('value', 'Mods', mods_val, 'arrow', on=lambda: self.show('mods'),
+                desc=('Enable or disable RomFS / ExeFS mods in the mods/ folder (synced with nx2navi.ini and in-game menu).',)),
             Row('value', 'Shader Cache', sh['summary'], sh['style'], check=sh['ready'], on=self.check_shaders_now,
                 desc=('Checks shader-cache, shader-prepared.bin, pipeline-cache.bin, and translator ID compatibility. '
                       'Select to re-check or clear a stale Vulkan pipeline cache.',)),
@@ -783,6 +788,32 @@ class App:
                 desc=('Launches the game with Benchmark Mode and Full Telemetry enabled to test these settings.',)),
             Row('action', 'Back', on=lambda: self.show('home'), height=40, desc=('Back to the main screen.',)),
         ]
+
+    def rows_mods(self):
+        gd = self.settings.get('game_dir')
+        mdir = Path(gd) / 'mods' if gd else None
+        if mdir:
+            mdir.mkdir(parents=True, exist_ok=True)
+        mods = game_cfg.list_mods(gd) if gd else []
+        rows = [
+            Row('value', 'Open Mods Folder', str(mdir) if mdir else '', 'arrow',
+                on=lambda: mdir and self.open(str(mdir)),
+                desc=('Drop unpacked mod folders here (RomFS, Atmosphere, or ExeFS patches).',)),
+            Row('divider'),
+        ]
+        if not mods:
+            rows.append(Row('value', 'No Mods Found', 'Drop mod folders in mods/', 'dim', on=lambda: None,
+                            desc=('Once you add mod folders to mods/, reopen this screen to toggle them on or off.',)))
+        else:
+            for m in mods:
+                name = m['name']
+                on = m['enabled']
+                rows.append(Row('value', name, 'On' if on else 'Off', 'normal' if on else 'dim', check=on,
+                                on=lambda n=name: (game_cfg.toggle_mod(gd, n), self.show('mods', self.focus)),
+                                desc=(f'Toggle mod "{name}" on or off in nx2navi.ini.',)))
+        rows.append(Row('divider'))
+        rows.append(Row('action', 'Back', on=lambda: self.show('home'), height=40, desc=('Back to the main screen.',)))
+        return rows
 
     def watch_game(self):
         if self.game_proc and self.game_proc.poll() is None:

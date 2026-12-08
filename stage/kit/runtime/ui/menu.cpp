@@ -1317,6 +1317,36 @@ static void tab_system(float scale) {
     opt_toggle_cfg_text("NX2NAVI_DISCORD_RPC", "Discord Rich Presence",
                         "Show your current game session on Discord while playing (applies live).");
 
+    opt_group_text("Mods");
+    mods_scan();
+    int nm = mods_count();
+    if (nm == 0) {
+        opt_text_str("No mods installed. Place mod folders inside mods/ next to orbitals.exe (RomFS, Atmosphere, or ExeFS patches).", false);
+    } else {
+        if (mods_changed()) opt_text_str("Mod changes take effect after restarting the game.", true);
+        for (int i = 0; i < nm; i++) {
+            ModInfo *m = mods_at(i);
+            if (!m) continue;
+            char id[96], note[128];
+            snprintf(id, sizeof id, "##mod_%d", i);
+            const char *val = m->problem == MOD_OK ? (m->enabled ? "On" : "Off") : "Disabled";
+            snprintf(note, sizeof note, "%s%s%s",
+                     (m->kind & MOD_ROMFS) ? "RomFS " : "",
+                     (m->kind & MOD_EXEFS) ? "ExeFS " : "",
+                     (m->kind & MOD_CHEATS) ? "Cheats" : "");
+            int act = opt_text_row(id, m->name, val, note[0] ? note : nullptr,
+                                   "Press A/Click to toggle mod on or off. Use Ctrl+Up/Down or X/Y to change load order (top wins).",
+                                   nm > 1);
+            if (act == 2 || act == -1 || act == 1) {
+                if (m->problem == MOD_OK) { mods_set_enabled(i, !m->enabled); opt_save_soon(); }
+            } else if (act == 3) {
+                mods_move(i, -1); opt_save_soon();
+            } else if (act == 4) {
+                mods_move(i, 1); opt_save_soon();
+            }
+        }
+    }
+
     opt_group_text("Benchmark & Diagnostics");
     if (opt_button_text("##bench_run", g_bench.active ? "Stop benchmark" : "Run 30s settings benchmark",
                         "Measure real gameplay Avg FPS, 1% Low, 0.1% Low, and frametime variance, saving results to benchmark-report.json.",

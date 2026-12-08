@@ -21,6 +21,7 @@
 #include "gfx.h"
 #include "mods.h"
 #include "nvn_api.h"
+#include "recomp_ach.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
 #include "vk.h"
@@ -310,6 +311,7 @@ static void series_shot(const tex_t *t, uint64_t n) {
 // counted by the back end only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
     const RtConfig *cfg = rt_config();
+    recomp_ach_frame(n);
     series_shot(t, n);
     int64_t w = cfg->seconds ? frame_step_world_us() : -1;
     if (w < 0 || (double)w < cfg->seconds * 1e6) return;

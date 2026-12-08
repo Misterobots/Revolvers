@@ -2,11 +2,21 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Orbitals Deluxe",
+  "repo": "Misterobots/Revolvers",
   "inputs": [
     {
       "id": "game",
-      "label": "Orbitals Digital Deluxe (.nup)",
-      "formats": [{ "type": "file", "extensions": ["nup"] }]
+      "role": "game",
+      "label": "Orbitals Digital Deluxe (.nup or extracted exefs/romfs folder)",
+      "help": "Select your legally dumped Switch 2 .nup package, or an extracted folder containing exefs/ and romfs/.",
+      "formats": [
+        { "type": "file", "extensions": ["nup"] },
+        { "type": "folder" }
+      ],
+      "check": {
+        "nup_build_id": "84dc546c",
+        "ids": ["040032B023CA4000", "040004F027560000"]
+      }
     }
   ],
   "start": {
@@ -22,7 +32,7 @@
     }
   },
   "prepare": {
-    "label": "Building Orbitals from your game file",
+    "label": "Building Orbitals from your Switch 2 copy",
     "program": ["python"],
     "args": ["{install}/kit/tools/recomplauncher_prepare.py", "--nup", "{input:game}", "--out", "{install}"],
     "env": {
@@ -35,11 +45,37 @@
     },
     "done": ["{install}/orbitals.exe", "{install}/build-provenance.json", "{install}/shader-prepared.bin"]
   },
+  "folders": {
+    "game": [{ "path": "{install}" }],
+    "logs": [{ "path": "{install}/logs" }],
+    "mods": [{ "path": "{install}/mods" }]
+  },
+  "actions": [
+    {
+      "id": "open_mods",
+      "label": "Open Mods Folder",
+      "help": "Place unpacked RomFS, Atmosphere, or ExeFS mod folders here, then enable them in-game under System -> Mods.",
+      "open": "mods"
+    },
+    {
+      "id": "open_logs",
+      "label": "Open Logs Folder",
+      "help": "Inspect nx2navi.log or attach it to bug reports.",
+      "open": "logs"
+    }
+  ],
+  "looks": {
+    "allowed": true,
+    "graphics": "vulkan"
+  },
+  "exit_codes": {
+    "0": "ok"
+  },
   "config": [
     {
       "id": "main",
       "format": "ini",
-      "file": "{install}/nx2navi.ini",
+      "file": [{ "path": "{install}/nx2navi.ini" }],
       "new": {
         "display.fullscreen": "1",
         "display.upscaler": "fsr",
@@ -123,9 +159,9 @@
     },
     {
       "id": "ue_scale",
-      "label": "3D Resolution Scale",
+      "label": "3D Resolution Scale (%)",
       "group": "Graphics",
-      "slider": { "key": "display.ue_scale", "min": 50, "max": 200, "step": 5, "format": "{value}%" }
+      "slider": { "key": "display.ue_scale", "min": 50, "max": 200, "step": 5, "format": "%d" }
     },
     {
       "id": "ue_quality",
@@ -151,9 +187,9 @@
     },
     {
       "id": "sharpness",
-      "label": "FSR Sharpness",
+      "label": "FSR Sharpness (%)",
       "group": "Graphics",
-      "slider": { "key": "display.sharpness", "min": 0, "max": 100, "step": 5, "format": "{value}%" }
+      "slider": { "key": "display.sharpness", "min": 0, "max": 100, "step": 5, "format": "%d" }
     },
     {
       "id": "aniso",
@@ -199,9 +235,9 @@
     },
     {
       "id": "volume",
-      "label": "Master Volume",
+      "label": "Master Volume (%)",
       "group": "Audio",
-      "slider": { "key": "audio.volume", "min": 0, "max": 100, "step": 5, "format": "{value}%" }
+      "slider": { "key": "audio.volume", "min": 0, "max": 100, "step": 5, "format": "%d" }
     },
     {
       "id": "mute_unfocused",
@@ -266,9 +302,9 @@
     },
     {
       "id": "rumble_strength",
-      "label": "Vibration Strength",
+      "label": "Vibration Strength (%)",
       "group": "Controls",
-      "slider": { "key": "input.rumble_strength", "min": 0, "max": 300, "step": 10, "format": "{value}%" }
+      "slider": { "key": "input.rumble_strength", "min": 0, "max": 300, "step": 10, "format": "%d" }
     },
     {
       "id": "motion",
@@ -335,8 +371,11 @@
     }
   ],
   "groups": [{ "id": "Advanced", "advanced": true }],
-  "saves": ["profile"],
+  "saves": ["{install}/profile"],
   "system": {
-    "windows": { "version": "10" }
+    "windows": {
+      "version": "10",
+      "graphics": { "vulkan": "1.3" }
+    }
   }
 }
