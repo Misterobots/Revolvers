@@ -77,6 +77,7 @@ KEY_SECTIONS = {
     'player1': 'input', 'player2': 'input', 'swap_splitscreen': 'input', 'pad_layout': 'input',
     'motion': 'input', 'rumble_strength': 'input', 'stick_sens': 'input', 'mouse_sens': 'input',
     'lang': 'language', 'menu_lang': 'language', 'operation_mode': 'language',
+    'mods_order': 'mods', 'mods_disabled': 'mods',
     'assume_focus': 'display', 'discord_rpc': 'discord', 'benchmark': 'diagnostics',
 }
 
@@ -412,3 +413,34 @@ def benchmark_recommendation(report: dict) -> str:
     if avg >= 28:
         return 'Playable 30 FPS — for 60 FPS, drop UE Quality to Medium and 3D Scale to 75-85%.'
     return 'GPU/CPU bound — try Auto Performance Settings or 720p + FSR Upscaling.'
+
+
+# ---- Universal Mods Manager (synced with runtime/mods.c and nx2navi.ini [mods])
+
+def list_mods(game_dir: str | Path) -> list[dict]:
+    """List mod subfolders in <game_dir>/mods with enabled state from nx2navi.ini."""
+    gd = Path(game_dir)
+    mdir = gd / 'mods'
+    if not mdir.is_dir():
+        return []
+    ini = Nx2Ini(gd / 'nx2navi.ini')
+    order = [x for x in ini.get('mods_order', '').split('|') if x]
+    disabled = {x for x in ini.get('mods_disabled', '').split('|') if x}
+    found = sorted([p.name for p in mdir.iterdir() if p.is_dir() and '|' not in p.name], key=str.lower)
+    ordered = [n for n in order if n in found] + [n for n in found if n not in order]
+    return [{'name': n, 'enabled': n not in disabled} for n in ordered]
+
+
+def toggle_mod(game_dir: str | Path, name: str) -> bool:
+    """Toggle a mod on/off in nx2navi.ini [mods] mods_disabled. Returns new enabled state."""
+    gd = Path(game_dir)
+    ini = Nx2Ini(gd / 'nx2navi.ini')
+    disabled = [x for x in ini.get('mods_disabled', '').split('|') if x]
+    if name in disabled:
+        disabled = [x for x in disabled if x != name]
+        enabled = True
+    else:
+        disabled.append(name)
+        enabled = False
+    ini.save({'mods_disabled': '|'.join(disabled)})
+    return enabled

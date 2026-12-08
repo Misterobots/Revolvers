@@ -51,8 +51,13 @@ def main():
         return 2
 
     print('progress 0 Starting build', flush=True)
+    src = Path(a.nup)
     cmd = [sys.executable, str(Path(__file__).with_name('make_game.py')),
-           '--nup', a.nup, '--out', a.out, '--msys', msys, '--events']
+           '--out', a.out, '--msys', msys, '--events']
+    if src.is_dir():
+        cmd += ['--exefs', str(src / 'exefs'), '--romfs', str(src / 'romfs')]
+    else:
+        cmd += ['--nup', str(src)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
     last = -1.0
     for line in p.stdout:

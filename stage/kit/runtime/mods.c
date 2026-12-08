@@ -27,7 +27,8 @@
 #include "mods.h"
 #include "platform/platform.h"
 
-#define TITLE "0100F2C0115B6000"
+#define TITLE "040032B023CA4000"
+#define TITLE_UPD "040004F027560000"
 #define MAX_MODS 512
 
 static ModInfo *mods;
@@ -57,8 +58,11 @@ static int has_file_cb(const char *name, int kind, uint64_t size, void *ctx) {
 
 // The first of the emulator and Atmosphere places of <mod>/<part> that is a folder, into out ("" none).
 static void find_root(const char *mod, const char *part, char *out, size_t cap) {
-    static const char *const forms[] = {"%s/%s", "%s/atmosphere/contents/" TITLE "/%s", "%s/contents/" TITLE "/%s",
-                                        "%s/" TITLE "/%s"};
+    static const char *const forms[] = {
+        "%s/%s",
+        "%s/atmosphere/contents/" TITLE "/%s", "%s/contents/" TITLE "/%s", "%s/" TITLE "/%s",
+        "%s/atmosphere/contents/" TITLE_UPD "/%s", "%s/contents/" TITLE_UPD "/%s", "%s/" TITLE_UPD "/%s"
+    };
     for (size_t i = 0; i < sizeof forms / sizeof *forms; i++) {
         if (snprintf(out, cap, forms[i], mod, part) < (int)cap && plat_dir_exists(out)) return;
     }
