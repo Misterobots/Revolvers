@@ -83,7 +83,7 @@ try {
     }
     if ($missingMsys.Count -gt 0) {
         Write-Host 'Installing required MSYS2 UCRT64 toolchain packages...' -ForegroundColor Yellow
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $KitDir 'setup-msys2.ps1')
+        & powershell -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $KitDir 'setup-msys2.ps1')
         if ($LASTEXITCODE -ne 0) {
             Fail-Pause 'MSYS2 toolchain setup failed. Check your internet connection and re-run setup.'
         }
@@ -95,7 +95,7 @@ try {
     }
 
     $buildScript = Join-Path $KitDir 'build-orbitals.ps1'
-    $buildArgs = @('-ExecutionPolicy', 'Bypass', '-File', $buildScript, '-Out', $OutDir, '-Msys', $ucrt)
+    $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $buildScript, '-Out', $OutDir, '-Msys', $ucrt)
 
     if ($SourceType -eq 'nup') {
         if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {

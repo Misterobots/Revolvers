@@ -28,6 +28,7 @@
 #include "input.h"
 #include "mods.h"
 #include "platform/platform.h"
+#include "recomp_ach.h"
 
 #ifdef _WIN32
 #define SEP "\\"
@@ -623,6 +624,7 @@ void cheats_set(int i, int on) {
     Cheat *c = &g_cheats[i];
     if (c->info.kind != CHEAT_CODE && c->info.kind != CHEAT_KEY && c->info.kind != CHEAT_DATA) return;
     plat_xchg32(&c->on, on != 0);
+    if (on) recomp_ach_casual("cheats");
     if (c->info.kind == CHEAT_CODE) rt_patch_switch(c->set, on);   // CHEAT_KEY: cheats_frame follows the buttons
     cfg_set(c->info.key, on ? "1" : "0");
     rt_log("cheats: %s/%s %s", c->info.mod, c->info.name, on ? "on" : "off");
@@ -633,8 +635,10 @@ void cheats_frame(uint64_t frame) {
     uint64_t keys = 0;
     int32_t lx, ly, rx, ry;
     input_poll(&keys, &lx, &ly, &rx, &ry);   // 0 while the menu is open
+    static int ach_casual_sent;
     for (int i = 0; i < g_n; i++) {
         Cheat *c = &g_cheats[i];
+        if (c->on && !ach_casual_sent) { ach_casual_sent = 1; recomp_ach_casual("cheats"); }
         switch (c->info.kind) {
         case CHEAT_KEY:
             if (c->set >= 0) {
