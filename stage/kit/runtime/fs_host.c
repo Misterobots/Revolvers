@@ -22,6 +22,7 @@
 #include "fs.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "recomp_ach.h"
 #include "romfs_path.h"
 
 #define NX2NAVI_APPLICATION_ID 0x0100f2c0115b6000ull
@@ -944,6 +945,8 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
             if (save_writer) {
                 plat_inc32(&save_writers);
                 save_touched();
+            } else if ((kind == M_SAVE || kind == M_SAVE_RO) && (mode & FS_OPEN_READ)) {
+                recomp_ach_save_loaded();
             }
             return 0;
         }
