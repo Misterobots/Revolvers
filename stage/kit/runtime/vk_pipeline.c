@@ -1,3 +1,4 @@
+#include "warp_sync.h"
 // Graphics and compute pipelines and descriptor layouts of the Vulkan replay. The op-stream replay (vk_exec.c)
 // collects NVN state into a VkPipeState and asks for the pipeline of each draw; this file maps that state to Vulkan,
 // numbers the descriptor bindings and keeps the caches.
@@ -3180,8 +3181,22 @@ static void prebuild_start(void) {
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
+
+    unsigned controls=0, memory=0;
+    uint32_t *patched=NULL;
+    if (cfg_get("NX2NAVI_WARP_TEST") && !strcmp(cfg_get("NX2NAVI_WARP_TEST"), "1") &&
+        vk_caps.sg_size==32)
+        patched=warp_sync(code,words,&words,&controls,&memory);
+    if (patched) {
+        static unsigned count;
+        unsigned num=__atomic_add_fetch(&count,1,__ATOMIC_RELAXED);
+        if (num<=3 || !(num%100))
+            rt_log("warp_sync: patched compute #%u, control=%u memory=%u",num,controls,memory);
+        code=patched;
+    }
     VkShaderModule m = make_module(code, words);
-    if (!m) return VK_NULL_HANDLE;
+
+    if (!m) { free(patched); return VK_NULL_HANDLE; }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -3195,6 +3210,7 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     if (P.f_full_subgroups && vk_caps.sg_size && lx && lx % vk_caps.sg_size == 0 && uses_subgroup_ops(code, words))
         ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     VkPipeline pipe = VK_NULL_HANDLE;
+    free(patched);
     crash_note("a compute pipeline", cs, NULL, NULL);
     if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     plat_crash_context(NULL);
