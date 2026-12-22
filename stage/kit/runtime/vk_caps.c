@@ -21,7 +21,7 @@
 #include "vk.h"
 #include "vk_gpa.h"
 
-VkCaps vk_caps = {.float64 = 1, .sg_size = 32};
+VkCaps vk_caps = {.float64 = 1, .sg_size = 32, .cs_sg_size = 32};
 static int f64_supported;
 static VkBool32 gpl_lib, gpl_fast;   // the driver's graphicsPipelineLibrary (feature), ...FastLinking (property)
 
@@ -112,6 +112,7 @@ void vk_caps_init(VkCtx *c) {
     static const VkShaderStageFlags stage[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
     uint32_t told[3];
     for (int i = 0; i < 3; i++) told[i] = vk_caps.sg_pin_stages & stage[i] ? want : sg.subgroupSize;
+    vk_caps.cs_sg_size = told[2];
     // Gathers (TLD4) pick their four texels with Maxwell's rounding; AMD and Intel round a coordinate that sits between
     // two texels the other way, which draws dark lines along object edges in shadow-map filtering (docs/maxwell.md 2.10;
     // seen on AMD). The translator biases gather coordinates by the host's sub-texel precision; NVIDIA rounds

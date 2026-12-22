@@ -48,6 +48,7 @@
 #include "nvn_hmap.h"
 #include "platform/platform.h"
 #include "tex.h"
+#include "vk_warp_sync.h"
 
 #define LOG_ONCE(...) do { static volatile int32_t once_; if (!plat_xchg32(&once_, 1)) rt_log(__VA_ARGS__); } while (0)
 
@@ -3180,21 +3181,54 @@ static void prebuild_start(void) {
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
+    static int warp_sync_on = -1;
+    if (warp_sync_on < 0) {
+        const char *e = cfg_get("NX2NAVI_VK_WARP_SYNC");
+        int on = !(e && *e == '0');
+        warp_sync_on = on;
+        if (!on) LOG_ONCE("vk_pipeline: compute warp-sync pass off (NX2NAVI_VK_WARP_SYNC=0)");
+    }
+    uint32_t *patched = NULL;
+    if (warp_sync_on && vk_caps.cs_sg_size) {
+        unsigned ws_ctrl = 0, ws_mem = 0;
+        uint32_t scope = vk_caps.cs_sg_size >= 32u ? 3u : 2u;
+        patched = spirv_warp_sync(code, words, scope, &words, &ws_ctrl, &ws_mem);
+        if (patched) {
+            static uint32_t ws_count;
+            uint32_t num = __atomic_add_fetch(&ws_count, 1u, __ATOMIC_RELAXED);
+            if (num <= 3u || !(num % 100u))
+                rt_log("vk_pipeline: warp_sync patched compute #%u (scope=%s, cs_sg=%u): control=%u memory=%u",
+                       num, scope == 3u ? "Subgroup" : "Workgroup", vk_caps.cs_sg_size, ws_ctrl, ws_mem);
+            code = patched;
+        }
+    }
     VkShaderModule m = make_module(code, words);
-    if (!m) return VK_NULL_HANDLE;
+    if (!m) {
+        free(patched);
+        return VK_NULL_HANDLE;
+    }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = l->layout, .flags = noopt_flag()};
-    pin_subgroup32(&ci.stage, &rqc, code, words);
+    int need_sg = uses_subgroup_ops(code, words) || patched != NULL;
+    if ((P.sg32_stages & VK_SHADER_STAGE_COMPUTE_BIT) && need_sg) {
+        rqc = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = vk_caps.sg_size};
+        ci.stage.pNext = &rqc;
+    }
     // Subgroup operations in a workgroup whose width is a whole number of subgroups need every subgroup full: the
     // driver may otherwise run partial ones, and a ballot over the culling's candidates then counted differently from
     // one frame to the next
     uint32_t lx = local_size_x(code, words);
-    if (P.f_full_subgroups && vk_caps.sg_size && lx && lx % vk_caps.sg_size == 0 && uses_subgroup_ops(code, words))
+    uint32_t sg_eff = (P.sg32_stages & VK_SHADER_STAGE_COMPUTE_BIT) ? vk_caps.sg_size : vk_caps.cs_sg_size;
+    if (P.f_full_subgroups && sg_eff && lx && lx % sg_eff == 0 &&
+        ((P.sg32_stages & VK_SHADER_STAGE_COMPUTE_BIT) ? need_sg : uses_subgroup_ops(code, words)))
         ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     VkPipeline pipe = VK_NULL_HANDLE;
+    free(patched);
     crash_note("a compute pipeline", cs, NULL, NULL);
     if (vkCreateComputePipelines(P.device, P.cache, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     plat_crash_context(NULL);
